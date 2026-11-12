@@ -413,6 +413,133 @@ def _run_use_case(ags: str, uc_name: str, fn, *args, **kwargs) -> dict:
         return None
 
 
+class _GemeindeRun:
+    """Run the enabled use cases of one Gemeinde and collect their results.
+
+    Each public method is one step of :func:`_process_gemeinde` (``home``, ``work``, ``hpc``, ``retail``,
+    ``public``, ``depot``). A step loads the prepared candidate layer(s), falls back to a synthetic candidate
+    at the Gemeinde's representative point if the real layer is empty, calls the ``use_case.py`` function via
+    :func:`_run_use_case` and stores the result in :attr:`results_summary`.
+
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key.
+    config : dict
+        Result of :func:`parse_config`.
+    prepared_dir : pathlib.Path
+        Directory with the prepared candidate layers.
+    uc_dict : dict
+        Input dictionary shared by all use cases (:func:`_base_uc_dict`).
+
+    Attributes
+    ----------
+    results_summary : dict
+        Maps a use case key (e.g. "home_detached", "hpc_urban") to ``{"charging_points",
+        "energy_grid_kWh", "installed_power"}``.
+    """
+
+    def __init__(self, ags: str, config: dict, prepared_dir: pathlib.Path, uc_dict: dict):
+        self.ags = ags
+        self.config = config
+        self.prepared_dir = prepared_dir
+        self.uc_dict = uc_dict
+        self.results_summary: dict = {}
+        self._public_after_multi_use = None
+        # existing_points/existing_capacity_kw are written into the prepared candidate files by BNetzA matching
+        # (retail/public/hpc) or by a previous scenario year (all use cases, see location_registry.py); pass
+        # the column names on so that distribute_charging_events*() seeds from them.
+        self._existing_cols = {}
+        if config["use_existing_infrastructure"] or config["previous_scenario_dir"]:
+            self._existing_cols = {"existing_points_column": "existing_points",
+                                   "existing_capacity_column": "existing_capacity_kw"}
+
+    def _candidates(self, layer: str, synthetic_layer: str | None = None) -> gpd.GeoDataFrame:
+        """Load the prepared candidates of ``layer``; use a synthetic candidate if there are none."""
+        candidates = dc.load_candidates(self.prepared_dir, layer, self.ags)
+        if candidates.empty:
+            candidates = _synthetic_center_candidate(self.ags, synthetic_layer or layer)
+        return candidates
+
+    def _run(self, summary_key: str, fn, *args, **kwargs):
+        """Run one use case function and record its (points, energy, power) result under ``summary_key``.
+
+        Returns the raw result of the use case (None if it failed or placed nothing).
+        """
+        result = _run_use_case(self.ags, summary_key, fn, *args, self.uc_dict,
+                               simulation_steps=self.uc_dict["simulation_steps"], **kwargs, **self._existing_cols)
+        if result:
+            points, energy, power = result[:3]
+            self.results_summary[summary_key] = {
+                "charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
+        return result
+
+    def home(self) -> None:
+        """Home charging, detached and apartment.
+
+        With a point limit per address, detached runs first and hands the vehicles that fit nowhere to the
+        apartment run (only possible if the Gemeinde has apartment candidates).
+        """
+        home_candidates = {mode: self._candidates(layer)
+                           for mode, layer in [("apartment", "home_apartment"), ("detached", "home_detached")]}
+        detached_limit = ((self.config["home_detached_max_points"] or None)
+                          if not home_candidates["apartment"].empty else None)
+        home_order = ["detached", "apartment"] if detached_limit else ["apartment", "detached"]
+        for mode in home_order:
+            candidates = home_candidates[mode]
+            if candidates.empty:
+                continue
+            self._run(f"home_{mode}", uc.home, candidates, mode=mode, vehicle_column="vehicle_id", label=self.ags,
+                      max_points_per_address=detached_limit if mode == "detached" else None)
+
+    def work(self) -> None:
+        """Workplace charging."""
+        candidates = self._candidates("work")
+        if not candidates.empty:
+            self._run("work", uc.work, candidates, weight_column="weight", vehicle_column="vehicle_id",
+                      label=self.ags)
+
+    def hpc(self) -> None:
+        """Fast charging: urban (with shopping events excluded) and highway."""
+        urban = self._candidates("hpc_urban")
+        if not urban.empty:
+            self._run("hpc_urban", uc.hpc, urban, uc_id="hpc_urban", weight_column="weight",
+                      charging_use_case="urban_fast", exclude_shopping=True)
+        rural = self._candidates("hpc_rural", synthetic_layer="hpc_highway")
+        if not rural.empty:
+            self._run("hpc_highway", uc.hpc, rural, uc_id="hpc_highway", weight_column="weight",
+                      charging_use_case="highway_fast", exclude_shopping=False)
+
+    def retail(self) -> None:
+        """Charging at retail parking; with the multi-use concept the remaining events go on to public."""
+        candidates = self._candidates("retail")
+        if not candidates.empty:
+            result = self._run("retail", uc.retail, candidates)
+            if result and self.config["multi_use_concept"] and self.config["use_case_multi_use"] == "retail":
+                self._public_after_multi_use = result[3]
+
+    def public(self) -> None:
+        """Public charging: points of interest and street parking at home (two independent populations).
+
+        Each side needs its own synthetic fallback; otherwise a Gemeinde with only one of them leaves the
+        other's demand unplaced.
+        """
+        poi = self._candidates("public_poi", synthetic_layer="public")
+        home_street = self._candidates("home_apartment", synthetic_layer="public_home_street")
+        if poi.empty and home_street.empty:
+            return
+        extra = {}
+        if self.config["multi_use_concept"]:
+            extra["charging_locations_public_after_multi_use"] = self._public_after_multi_use
+        self._run("public", uc.public, poi, home_street, **extra)
+
+    def depot(self) -> None:
+        """Depot charging."""
+        candidates = self._candidates("depot")
+        if not candidates.empty:
+            self._run("depot", uc.depot, candidates)
+
+
 def _write_vehicle_profiles(ags: str, charging_events: pd.DataFrame, full_profiles: pd.DataFrame,
                              gemeinde_result_dir: pathlib.Path, result_dir: pathlib.Path) -> None:
     """Write the vehicle profiles of one Gemeinde, with placed locations, to a Parquet file.
@@ -556,7 +683,6 @@ def _process_gemeinde(ags: str):
     config = _WORKER["config"]
     demand_df = _WORKER["demand_df"]
     pool_index = _WORKER["pool_index"]
-    prepared_dir = _WORKER["prepared_dir"]
     result_dir = _WORKER["result_dir"]
 
     gemeinde_demand = demand_df.loc[demand_df["AGS"] == ags]
@@ -578,127 +704,20 @@ def _process_gemeinde(ags: str):
     gemeinde_result_dir = pathlib.Path(result_dir, "gemeinden", ags)
     gemeinde_result_dir.mkdir(parents=True, exist_ok=True)
 
-    uc_dict = _base_uc_dict(config, ags, charging_events, gemeinde_result_dir)
-    results_summary = {}
-    charging_events_public_after_multi_use = None
-
-    # existing_points/existing_capacity_kw are written into the prepared candidate files by BNetzA matching
-    # (retail/public/hpc) or by a previous scenario year (all use cases, see location_registry.py); pass the
-    # column names on so that distribute_charging_events*() seeds from them.
-    existing_cols = {}
-    if config["use_existing_infrastructure"] or config["previous_scenario_dir"]:
-        existing_cols = {"existing_points_column": "existing_points", "existing_capacity_column": "existing_capacity_kw"}
-
-    if config["run_home"]:
-        home_candidates = {}
-        for mode, layer in [("apartment", "home_apartment"), ("detached", "home_detached")]:
-            candidates = dc.load_candidates(prepared_dir, layer, ags)
-            if candidates.empty:
-                candidates = _synthetic_center_candidate(ags, layer)
-            home_candidates[mode] = candidates
-        # With a point limit per address, detached runs first and hands the vehicles that fit nowhere to the
-        # apartment run (only possible if the Gemeinde has apartment candidates).
-        detached_limit = (config["home_detached_max_points"] or None) if not home_candidates["apartment"].empty else None
-        home_order = ["detached", "apartment"] if detached_limit else ["apartment", "detached"]
-        for mode in home_order:
-            candidates = home_candidates[mode]
-            if candidates.empty:
-                continue
-            result = _run_use_case(ags, f"home_{mode}", uc.home, candidates, uc_dict, mode=mode,
-                                    simulation_steps=uc_dict["simulation_steps"], vehicle_column="vehicle_id",
-                                    label=ags, max_points_per_address=detached_limit if mode == "detached" else None,
-                                    **existing_cols)
-            if result:
-                points, energy, power = result
-                results_summary[f"home_{mode}"] = {"charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
-
-    if config["run_work"]:
-        candidates = dc.load_candidates(prepared_dir, "work", ags)
-        if candidates.empty:
-            candidates = _synthetic_center_candidate(ags, "work")
-        if not candidates.empty:
-            result = _run_use_case(ags, "work", uc.work, candidates, uc_dict, weight_column="weight",
-                                    simulation_steps=uc_dict["simulation_steps"], vehicle_column="vehicle_id",
-                                    label=ags, **existing_cols)
-            if result:
-                points, energy, power = result
-                results_summary["work"] = {"charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
-
-    if config["run_hpc"]:
-        urban = dc.load_candidates(prepared_dir, "hpc_urban", ags)
-        if urban.empty:
-            urban = _synthetic_center_candidate(ags, "hpc_urban")
-        if not urban.empty:
-            result = _run_use_case(ags, "hpc_urban", uc.hpc, urban, uc_dict, uc_id="hpc_urban",
-                                    weight_column="weight", charging_use_case="urban_fast", exclude_shopping=True,
-                                    simulation_steps=uc_dict["simulation_steps"], **existing_cols)
-            if result:
-                points, energy, power = result
-                results_summary["hpc_urban"] = {"charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
-
-        rural = dc.load_candidates(prepared_dir, "hpc_rural", ags)
-        if rural.empty:
-            rural = _synthetic_center_candidate(ags, "hpc_highway")
-        if not rural.empty:
-            result = _run_use_case(ags, "hpc_highway", uc.hpc, rural, uc_dict, uc_id="hpc_highway",
-                                    weight_column="weight", charging_use_case="highway_fast", exclude_shopping=False,
-                                    simulation_steps=uc_dict["simulation_steps"], **existing_cols)
-            if result:
-                points, energy, power = result
-                results_summary["hpc_highway"] = {"charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
-
-    if config["run_retail"]:
-        candidates = dc.load_candidates(prepared_dir, "retail", ags)
-        if candidates.empty:
-            candidates = _synthetic_center_candidate(ags, "retail")
-        if not candidates.empty:
-            result = _run_use_case(ags, "retail", uc.retail, candidates, uc_dict,
-                                    simulation_steps=uc_dict["simulation_steps"], **existing_cols)
-            if result:
-                if config["multi_use_concept"] and config["use_case_multi_use"] == "retail":
-                    points, energy, power, charging_events_public_after_multi_use = result
-                else:
-                    points, energy, power = result
-                results_summary["retail"] = {"charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
-
-    if config["run_public"]:
-        poi = dc.load_candidates(prepared_dir, "public_poi", ags)
-        home_street = dc.load_candidates(prepared_dir, "home_apartment", ags)
-        # public() places two independent event populations (poi and home street), so each side needs its own
-        # fallback; otherwise a Gemeinde with only one of them leaves the other's demand unplaced.
-        if poi.empty:
-            poi = _synthetic_center_candidate(ags, "public")
-        if home_street.empty:
-            home_street = _synthetic_center_candidate(ags, "public_home_street")
-        if not poi.empty or not home_street.empty:
-            if config["multi_use_concept"]:
-                result = _run_use_case(ags, "public", uc.public, poi, home_street, uc_dict,
-                                        charging_locations_public_after_multi_use=charging_events_public_after_multi_use,
-                                        simulation_steps=uc_dict["simulation_steps"], **existing_cols)
-            else:
-                result = _run_use_case(ags, "public", uc.public, poi, home_street, uc_dict,
-                                        simulation_steps=uc_dict["simulation_steps"], **existing_cols)
-            if result:
-                points, energy, power = result
-                results_summary["public"] = {"charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
-
-    if config["run_depot"]:
-        candidates = dc.load_candidates(prepared_dir, "depot", ags)
-        if candidates.empty:
-            candidates = _synthetic_center_candidate(ags, "depot")
-        if not candidates.empty:
-            result = _run_use_case(ags, "depot", uc.depot, candidates, uc_dict,
-                                    simulation_steps=uc_dict["simulation_steps"], **existing_cols)
-            if result:
-                points, energy, power = result
-                results_summary["depot"] = {"charging_points": points, "energy_grid_kWh": energy, "installed_power": power}
+    run = _GemeindeRun(ags, config, _WORKER["prepared_dir"],
+                       _base_uc_dict(config, ags, charging_events, gemeinde_result_dir))
+    for enabled, step in [(config["run_home"], run.home), (config["run_work"], run.work),
+                          (config["run_hpc"], run.hpc), (config["run_retail"], run.retail),
+                          (config["run_public"], run.public), (config["run_depot"], run.depot)]:
+        if enabled:
+            step()
 
     try:
         _write_vehicle_profiles(ags, charging_events, full_profiles, gemeinde_result_dir, result_dir)
     except Exception:
         warnings.warn(f"Gemeinde {ags}: writing vehicle profiles failed:\n{traceback.format_exc()}")
 
-    return ags, results_summary
+    return ags, run.results_summary
 
 
 def main():
