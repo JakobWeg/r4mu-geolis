@@ -1,6 +1,10 @@
-"""Municipality vehicle demand (input_vehicles_2024.xlsx) and the SimBEV
-driving-profile pool (base_..._simbev_run/<RegioStaR7-Typ>/) that DE-wide
-runs (run_de.py) sample from.
+"""Vehicle demand per municipality and the SimBEV driving-profile pool sampled by the DE-wide runs.
+
+Reads the vehicle counts per Gemeinde from input_vehicles_<year>.xlsx, indexes the SimBEV pool
+(base_..._simbev_run/<RegioStaR7 type>/<car_type>_NNNNN_events.csv), converts the pool once to Parquet,
+draws pool profiles for each Gemeinde (sample_vehicles) and builds that Gemeinde's charging-event and
+vehicle-profile tables (build_charging_events_for_gemeinde). Used by run_de.py; the vehicle_profiles output
+is consolidated later by restructure_output.py.
 """
 import multiprocessing as mp
 import os
@@ -12,8 +16,8 @@ import pandas as pd
 
 import utility
 
-# Maps the long RegioStaR7-Typ labels used in input_vehicles_2024.xlsx to the
-# short codes used as pool folder names / in simbev's regions.csv.
+# Long RegioStaR7-Typ labels of the input Excel file -> short codes used as pool folder names and in
+# SimBEV's regions.csv.
 REGIOSTAR7_LABELS = {
     "Stadtregion - Metropole": "SR_Metro",
     "Stadtregion - Regiopole und Großstadt": "SR_Gross",
@@ -24,8 +28,8 @@ REGIOSTAR7_LABELS = {
     "Ländliche Region - Kleinstädtischer, dörflicher Raum": "LR_Klein",
 }
 
-# Maps the vehicle-count columns in input_vehicles_2024.xlsx to the pool file
-# prefixes used in base_..._simbev_run/<RegioStaR7>/<prefix>_NNNNN_*.csv
+# Vehicle-count columns of the input Excel file -> pool file prefixes in
+# base_..._simbev_run/<RegioStaR7>/<prefix>_NNNNN_*.csv
 CAR_TYPE_COLUMNS = {
     "Pkw privat Kleinwagen BEV": "bev_mini",
     "Pkw privat Kleinwagen PHEV": "phev_mini",
@@ -38,8 +42,7 @@ CAR_TYPE_COLUMNS = {
     "N1-Fahrzeuge BEV": "bev_light_duty_vehicle",
 }
 
-# car_type prefixes considered "Commercial" (rest is "Private"), mirroring
-# the Type column of the old Berlin pipeline (see __main__.py:parse_car_data)
+# car_type prefixes classified as "Commercial" in the Type column (all others are "Private").
 COMMERCIAL_CAR_TYPES = {"bev_commercial", "phev_commercial", "bev_light_duty_vehicle"}
 
 AGS_COLUMN = "AGS-Schlüssel"
@@ -48,27 +51,31 @@ GEMEINDE_COLUMN = "Gemeindename"
 
 
 def load_municipality_demand(xlsx_path: pathlib.Path, vehicle_classes: list = None) -> pd.DataFrame:
-    """Read input_vehicles_2024.xlsx into a tidy long-format table with
-    columns: AGS, Gemeindename, RegioStaR7, car_type, n_vehicles.
+    """Read the vehicle demand Excel file into a long-format table.
 
-    vehicle_classes: optional allowlist of car_type values (CAR_TYPE_COLUMNS'
-    values, e.g. "bev_mini") to include - every other input column is
-    dropped entirely (not sampled, not counted, not present in any output
-    table) rather than just zeroed out. None (default) keeps every class in
-    CAR_TYPE_COLUMNS. See run_de.py's parse_config "vehicle_classes".
+    Parameters
+    ----------
+    xlsx_path : pathlib.Path
+        Excel file with one row per Gemeinde (columns AGS-Schlüssel, Gemeindename, RegioStaR7-Typ and one
+        vehicle-count column per entry of CAR_TYPE_COLUMNS).
+    vehicle_classes : list of str, optional
+        Allowlist of car_type values (values of CAR_TYPE_COLUMNS, e.g. "bev_mini"). Other classes are dropped
+        entirely, not just zeroed. None keeps all classes (see run_de.py parse_config "vehicle_classes").
 
-    Note: "N1-Fahrzeuge BEV" maps to the SimBEV pool's bev_light_duty_vehicle
-    (~95 kWh battery, <=350 kW charging, has "depot" charging events) - NOT
-    bev_heavy_duty_vehicle, which is a separate pool parameterised as genuine
-    N2/N3 heavy trucks (>450 kWh battery swings, up to 1000 kW MCS charging)
-    and has no corresponding column in the input Excel at all.
+    Returns
+    -------
+    pandas.DataFrame
+        Columns AGS (8-digit str), Gemeindename, RegioStaR7 (short code), car_type, n_vehicles (int).
+
+    Notes
+    -----
+    "N1-Fahrzeuge BEV" maps to the SimBEV pool bev_light_duty_vehicle (about 95 kWh battery, up to 350 kW,
+    has depot charging). The separate bev_heavy_duty_vehicle pool (N2/N3 trucks) has no input column.
     """
     df = pd.read_excel(xlsx_path)
 
-    # Drop a trailing "Summe"/totals row some spreadsheet edits leave at the
-    # bottom of the table (no AGS/Gemeindename/RegioStaR7-Typ, just numeric
-    # column totals) - not a real municipality, would otherwise trip the
-    # RegioStaR7-Typ validation right below or get sampled as Gemeinde #10748.
+    # Drop a trailing totals row (no AGS/Gemeindename/RegioStaR7-Typ, only numeric sums); it is not a
+    # municipality and would fail the RegioStaR7-Typ validation below.
     df = df.dropna(subset=[AGS_COLUMN, GEMEINDE_COLUMN, REGIOSTAR7_COLUMN], how="all")
 
     unknown_labels = set(df[REGIOSTAR7_COLUMN].unique()) - set(REGIOSTAR7_LABELS)
@@ -96,10 +103,19 @@ def load_municipality_demand(xlsx_path: pathlib.Path, vehicle_classes: list = No
 
 
 def build_pool_index(pool_dir: pathlib.Path) -> dict:
-    """Group the SimBEV pool files by RegioStaR7 type and car_type prefix.
+    """Group the SimBEV pool event files by RegioStaR7 type and car_type.
 
-    Returns {regiostar7: {car_type: [Path, ...]}}. Missing RegioStaR7 folders
-    are logged and left out (skip+warn, per run_de.py's robustness contract).
+    Missing RegioStaR7 folders or car types without files only produce a warning and an empty entry.
+
+    Parameters
+    ----------
+    pool_dir : pathlib.Path
+        SimBEV pool directory with one subfolder per RegioStaR7 short code.
+
+    Returns
+    -------
+    dict
+        {regiostar7: {car_type: [pathlib.Path, ...]}} with the files sorted by name (<car_type>_*_events.csv).
     """
     pool_dir = pathlib.Path(pool_dir)
     index = {}
@@ -120,10 +136,29 @@ def build_pool_index(pool_dir: pathlib.Path) -> dict:
 
 
 def sample_vehicles(ags: str, regiostar7: str, demand_df: pd.DataFrame, pool_index: dict, seed: int) -> list:
-    """Draw (with replacement) the required number of pool profiles for one
-    Gemeinde, seeded reproducibly from (seed, AGS).
+    """Draw pool profiles (with replacement) for the vehicles of one Gemeinde.
 
-    Returns a list of dicts: {vehicle_id, car_type, source_file}.
+    The draw is reproducible: the generator is seeded with (seed, AGS). Car types without pool files are
+    skipped with a warning.
+
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key.
+    regiostar7 : str
+        RegioStaR7 short code selecting the pool.
+    demand_df : pandas.DataFrame
+        Output of load_municipality_demand().
+    pool_index : dict
+        Output of build_pool_index() or prepare_pool_cache().
+    seed : int
+        Base random seed.
+
+    Returns
+    -------
+    list of dict
+        One dict per vehicle instance with keys vehicle_id ("<ags>_<car_type>_<NNNNN>"), car_type and
+        source_file (path of the drawn pool file).
     """
     rng = np.random.default_rng((seed, int(ags)))
     car_pools = pool_index.get(regiostar7, {})
@@ -151,65 +186,69 @@ def sample_vehicles(ags: str, regiostar7: str, demand_df: pd.DataFrame, pool_ind
 
 
 def _pool_cache_dir(pool_dir) -> pathlib.Path:
+    """Return the Parquet cache directory next to the pool directory (<pool name>_parquet_cache)."""
     pool_dir = pathlib.Path(pool_dir)
     return pool_dir.parent / (pool_dir.name + "_parquet_cache")
 
 
 def _convert_pool_file(paths: tuple) -> None:
-    """prepare_pool_cache()'s mp.Pool worker: converts one raw SimBEV pool
-    CSV into its pre-normalized Parquet cache file. Module-level (not
-    nested/lambda) - Windows multiprocessing (spawn) must be able to pickle
-    and re-import it in each worker. Idempotent: skips if already converted,
-    so re-running a scenario year (or resuming after a crash) doesn't
-    reconvert files a previous run already cached.
+    """Convert one pool CSV to its normalized Parquet cache file (mp.Pool worker of prepare_pool_cache).
+
+    Renames energy_grid to energy, coerces numeric columns and adds pos_in_profile. Does nothing if the cache
+    file already exists, so an interrupted or repeated run only converts the missing files.
+
+    Parameters
+    ----------
+    paths : tuple of pathlib.Path
+        (csv_path, cache_path).
+
+    Notes
+    -----
+    Must stay a module-level function so that it can be pickled under Windows' "spawn" start method.
     """
     csv_path, cache_path = paths
     if cache_path.exists():
         return
     profile = pd.read_csv(csv_path)
-    # 0-based position of each row within THIS profile's own original file,
-    # captured before any filtering ever happens to it. restructure_output.py
-    # reconstructs each row's event_id as event_id_start + pos_in_profile;
-    # that only stays correct if pos_in_profile survives even for vehicle
-    # instances that end up keeping just a filtered subset of rows (see
-    # build_charging_events_for_gemeinde's non-representative-instance path).
+    # 0-based row position within the original profile file, taken before any row filtering.
+    # restructure_output.py derives event_id as event_id_start + pos_in_profile, which only stays correct
+    # for instances that keep a subset of rows (see build_charging_events_for_gemeinde) if it is stored here.
     profile["pos_in_profile"] = np.arange(len(profile), dtype=np.int32)
     profile = profile.rename(columns={"energy_grid": "energy"})
     for numeric_col in ("energy_battery", "average_charging_power"):
         if numeric_col in profile.columns:
-            # A minority of pool CSVs store some numeric columns as quoted
-            # strings instead of plain floats; concatenating those files with
-            # normal ones later yields an object-dtype column pyarrow can't
-            # write to Parquet ("Could not convert '0.0' ... to double").
-            # Coerce defensively.
+            # Some pool CSVs store numeric columns as quoted strings; mixed with normal files this gives an
+            # object-dtype column that pyarrow cannot write to Parquet, so coerce to float.
             profile[numeric_col] = pd.to_numeric(profile[numeric_col], errors="coerce")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic: an interrupted write used to leave a truncated cache file that
-    # the `cache_path.exists()` check above (and prepare_pool_cache's
-    # to_convert filter) then treated as converted forever.
+    # Atomic write (temp file, then replace): a truncated cache file would otherwise be treated as
+    # converted by the exists() checks here and in prepare_pool_cache().
     tmp_path = cache_path.with_name(cache_path.name + ".tmp")
     profile.to_parquet(tmp_path, index=False)
     utility.replace_with_retry(tmp_path, cache_path)
 
 
 def prepare_pool_cache(pool_dir, index: dict, n_workers: int = None) -> dict:
-    """One-time, whole-pool preprocessing pass: converts every SimBEV pool
-    CSV referenced in `index` into an already-normalized Parquet cache file
-    (see _convert_pool_file), then returns a copy of `index` pointing at
-    those cache files instead of the raw CSVs.
+    """Convert all pool CSVs of an index to Parquet (one-time) and return an index pointing at the cache.
 
-    Without this, sampling with replacement means the same handful-thousand
-    distinct profiles nationwide (far fewer than the number of sampled
-    vehicle instances) each got re-read AND re-processed (CSV parse, column
-    rename, numeric coercion) from scratch by EVERY Gemeinde that happened to
-    draw them - build_charging_events_for_gemeinde's cache only helps within
-    one Gemeinde's own worker process, not across the 10,747 Gemeinden or the
-    16 worker processes that each independently draw from the same shared
-    pool. This preprocessing is pure, deterministic, per-file work that does
-    not depend on which Gemeinde or vehicle instance ends up drawing a
-    profile, so doing it once nationwide instead of once per draw removes
-    redundant work without changing any result. Parquet is also simply
-    faster to read back than CSV, for every one of the many repeat reads.
+    Sampling with replacement draws the same few thousand profiles again and again, in every Gemeinde and
+    every worker process. Converting each file once (CSV parse, column rename, numeric coercion) avoids
+    redoing that work per draw and does not change any result; Parquet is also faster to read back.
+    Conversion runs in a multiprocessing pool and skips files that are already cached.
+
+    Parameters
+    ----------
+    pool_dir : str or pathlib.Path
+        SimBEV pool directory; the cache is written next to it (see _pool_cache_dir).
+    index : dict
+        Output of build_pool_index(): {regiostar7: {car_type: [csv_path, ...]}}.
+    n_workers : int, optional
+        Number of conversion processes; defaults to the CPU count minus one.
+
+    Returns
+    -------
+    dict
+        Copy of `index` with the CSV paths replaced by the corresponding Parquet cache paths.
     """
     pool_dir = pathlib.Path(pool_dir)
     cache_dir = _pool_cache_dir(pool_dir)
@@ -238,88 +277,83 @@ def prepare_pool_cache(pool_dir, index: dict, n_workers: int = None) -> dict:
 
 
 def _load_raw_profile(source_file) -> pd.DataFrame:
-    """Read one already-cached pool profile (see prepare_pool_cache/
-    _convert_pool_file - rename, numeric coercion and pos_in_profile are
-    baked in at conversion time, not redone here) - WITHOUT vehicle-instance
-    tagging (car_type, vehicle_id, Type). Kept separate from
-    load_and_tag_profile() so a distinct source_file can be read from disk
-    exactly once and its content reused for every sampled vehicle instance
-    that draws it: sampling is with replacement from a pool far smaller than
-    the number of instances (~7,200 files per RegioStaR7 type), so one
-    megacity alone can draw the same file 100+ times - see
-    build_charging_events_for_gemeinde().
+    """Read one cached pool profile without vehicle-instance tags (car_type, vehicle_id, Type).
+
+    Rename, numeric coercion and pos_in_profile were already applied by _convert_pool_file(). Kept separate
+    from load_and_tag_profile() so that a source file is read once and reused for every vehicle instance
+    that draws it (see build_charging_events_for_gemeinde).
     """
     return pd.read_parquet(source_file)
 
 
 def _tag_profile(profile: pd.DataFrame, vehicle: dict) -> pd.DataFrame:
-    """Stamp one already-loaded raw profile with one sampled vehicle
-    instance's identity. Always copies - the raw profile may be the shared
-    cache entry reused across many instances of the same source_file."""
+    """Return a tagged copy of a raw profile for one sampled vehicle instance.
+
+    Adds car_type, vehicle_id, Type ("Commercial"/"Private") and source_file. The profile is always copied
+    because it may be a shared cache entry.
+    """
     profile = profile.copy()
     profile["car_type"] = vehicle["car_type"]
     profile["vehicle_id"] = vehicle["vehicle_id"]
     profile["Type"] = "Commercial" if vehicle["car_type"] in COMMERCIAL_CAR_TYPES else "Private"
-    # Stable identity of the underlying pool profile (not the sampled
-    # vehicle instance) - sampling draws with replacement, both within one
-    # Gemeinde and across all of them sharing the same RegioStaR7 pool, so
-    # the same profile file gets reused ~65x on average nationwide. This is
-    # what lets restructure_output.py store each distinct profile's events
-    # once instead of once per vehicle that happened to draw it.
+    # source_file identifies the pool profile (not the vehicle instance); it lets restructure_output.py
+    # store the events of each distinct profile once instead of once per vehicle drawing it.
     profile["source_file"] = str(vehicle["source_file"])
     return profile
 
 
 def load_and_tag_profile(vehicle: dict) -> pd.DataFrame:
-    """Load one sampled pool CSV and tag it with vehicle/type metadata,
-    harmonizing columns onto the schema the existing use_case.py pipeline
-    expects (energy, Type, car_type, vehicle_id).
+    """Load the pool profile of one sampled vehicle and tag it with vehicle and type metadata.
+
+    Parameters
+    ----------
+    vehicle : dict
+        Element of sample_vehicles()' result (vehicle_id, car_type, source_file).
+
+    Returns
+    -------
+    pandas.DataFrame
+        The profile rows plus columns car_type, vehicle_id, Type and source_file, in the schema expected by
+        the use_case.py pipeline (energy, Type, car_type, vehicle_id).
     """
     return _tag_profile(_load_raw_profile(vehicle["source_file"]), vehicle)
 
 
 def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
-    """Load and concatenate all sampled vehicle profiles for one Gemeinde.
+    """Build the charging-event and vehicle-profile tables of one Gemeinde from its sampled vehicles.
 
-    Returns (charging_events, vp):
-    - charging_events: only rows that represent an actual charging event
-      (mirrors __main__.py:parse_car_data's output shape), tagged with a
-      Gemeinde-unique event_id.
-    - vp: the table written out as vehicle_profiles/<ags>.parquet. For the
-      FIRST vehicle instance to draw a given source_file (the "representative"
-      of that profile) this holds every row (driving included), since
-      restructure_output.py needs one full profile's worth of rows to write
-      ev_event the first time it sees that profile anywhere in the whole
-      nationwide run. Every OTHER instance drawing the same profile only
-      contributes its own charging rows (or, on the rare profile with zero
-      charging events all year, one fallback row) - its driving legs are
-      byte-identical to the representative's and dropping them is exactly
-      what keeps this scaling with the number of DISTINCT profiles drawn
-      instead of the number of vehicle INSTANCES. Sampling with replacement
-      means a single megacity can draw ~7,200 distinct profiles hundreds of
-      thousands of times each - holding every instance's full driving-leg
-      history (not just its ~7% of rows that are charging events) blew up to
-      ~440GB for Berlin's 2037 demand alone (849,190 instances), confirmed
-      via an out-of-memory crash reading the pool CSVs.
+    Instances that draw the same source file are handled together. The first instance (the
+    "representative") keeps all rows of the profile, driving legs included, because restructure_output.py
+    needs one full profile to write ev_event the first time it sees it. Every other instance keeps only its
+    charging rows (or one fallback row if the profile has no charging event), since its driving legs are
+    identical to the representative's. This keeps the size proportional to the number of distinct profiles
+    rather than vehicle instances, which matters for megacities with hundreds of thousands of vehicles.
+
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key (not used in the computation).
+    vehicles : list of dict
+        Output of sample_vehicles() with Parquet-cache source files (see prepare_pool_cache).
+
+    Returns
+    -------
+    tuple of pandas.DataFrame
+        (charging_events, vp), both empty if there are no vehicles.
+
+        - charging_events: rows with station_charging_capacity != 0, with the additional columns
+          profile_row_index (index of the row in vp), charging_use_case (filled from use_case where missing)
+          and event_id (Gemeinde-local sequential int64).
+        - vp: table written as vehicle_profiles/<ags>.parquet (all rows of the representatives, charging rows
+          of the other instances), with car_type, vehicle_id, Type and source_file.
     """
     if not vehicles:
         empty = pd.DataFrame()
         return empty, empty
 
-    # Grouped by source_file (dict preserves first-appearance order, Python
-    # 3.7+) instead of tagging one instance at a time: car_type/Type/
-    # source_file are properties of the FILE, identical for every instance
-    # that draws it - only vehicle_id differs. With sampling drawing the same
-    # handful of files hundreds of thousands of times for a megacity, tagging
-    # instance-by-instance meant hundreds of thousands of separate small
-    # pandas DataFrame constructions (.copy() + 4 column assignments each) -
-    # confirmed to dominate this function's cost (measured: 784 vehicles/sec,
-    # ~1083s projected for Berlin's 849,190 2037 instances). Tiling all of a
-    # file's non-representative instances into ONE block per file (repeating
-    # its charging-only rows and a properly-repeated vehicle_id array,
-    # instead of building each instance's block separately) turns hundreds of
-    # thousands of small DataFrame constructions into a few thousand -
-    # measured ~14.8x faster (11,600 vehicles/sec) at the same test scale.
+    # Group by source_file (dict keeps first-appearance order): car_type, Type and source_file are properties
+    # of the file, only vehicle_id differs per instance. Tiling all non-representative instances of a file
+    # into one block avoids hundreds of thousands of small DataFrame constructions for a megacity.
     vehicles_by_file = {}
     for vehicle in vehicles:
         vehicles_by_file.setdefault(vehicle["source_file"], []).append(vehicle)
@@ -329,19 +363,12 @@ def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
         raw = _load_raw_profile(sf)
         car_type = vlist[0]["car_type"]
         vehicle_type = "Commercial" if car_type in COMMERCIAL_CAR_TYPES else "Private"
-        # str(sf), not the raw Path: pool_index (see prepare_pool_cache)
-        # stores source_file as a pathlib.Path, and assigning a Path object
-        # into a DataFrame column (instead of converting it to plain text
-        # first) produces an object-dtype column pyarrow can't serialize -
-        # confirmed via "Could not convert WindowsPath(...) ... did not
-        # recognize Python value type when inferring an Arrow data type"
-        # when _write_vehicle_profiles() tried to write it out.
+        # Store source_file as str: a pathlib.Path in a DataFrame column gives an object column that pyarrow
+        # cannot serialize.
         sf_str = str(sf)
 
-        # Representative (first instance in the original vehicles order to
-        # draw this file - see the module-level docstring above on why this
-        # must match restructure_output.py's own "first occurrence" pick):
-        # gets every row, tagged with its own vehicle_id.
+        # The representative (first instance drawing this file; must match restructure_output.py's own
+        # "first occurrence" pick) keeps every row.
         representative = vlist[0]
         rep_block = raw.copy()
         rep_block["car_type"] = car_type
@@ -355,17 +382,11 @@ def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
             continue
         part = raw.loc[raw["station_charging_capacity"] != 0]
         if part.empty:
-            # This profile had zero charging events all year - still need
-            # exactly one row per instance so restructure_output.py's
-            # drop_duplicates("vehicle_id") counts it as a sampled vehicle
-            # instance (ev_mapping_ev_municipality).
+            # No charging event all year: keep one row per instance so that restructure_output.py's
+            # drop_duplicates("vehicle_id") still counts the instance (ev_mapping_ev_municipality).
             part = raw.iloc[[0]]
         k = len(part)
-        # np.tile (not pd.concat([part] * len(others))) for the shared
-        # charging-row content: repeating the underlying numpy/arrow buffers
-        # directly is far cheaper than re-concatenating len(others) copies
-        # of the same small DataFrame, especially since len(others) is
-        # exactly where this function used to spend nearly all its time.
+        # np.tile is far cheaper than pd.concat([part] * len(others)) for repeating the shared charging rows.
         tiled = part.iloc[np.tile(np.arange(k), len(others))].reset_index(drop=True)
         tiled["car_type"] = car_type
         tiled["vehicle_id"] = np.repeat([o["vehicle_id"] for o in others], k)
@@ -377,33 +398,16 @@ def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
     del group_blocks
 
     charging_events = vp.loc[vp["station_charging_capacity"] != 0].copy()
-    # Stable positional link back into vp, captured BEFORE the reset_index()
-    # below discards it - lets _write_vehicle_profiles() write each event's
-    # resolved location_id back by direct position instead of re-matching on
-    # (vehicle_id, event_start, event_time). That match was fragile:
-    # use_case_helpers.park_time_limitation() (config charging_time_limit)
-    # shortens event_time for a fraction of "street" events for placement
-    # purposes only, so vp keeps the ORIGINAL event_time while the
-    # placed/saved event carries the SHORTENED one - the two no longer
-    # agree, so the old key-based merge silently failed to find these rows
-    # and their location got dropped even though placement succeeded
-    # internally (confirmed: ~16% of one Gemeinde's "street" events had
-    # event_time changed, matching the ~18% of "street" charging events
-    # found unmapped in the final output).
+    # Positional link back into vp, saved before reset_index() discards it. It lets _write_vehicle_profiles()
+    # write each event's location_id back by position instead of matching on (vehicle_id, event_start,
+    # event_time), which fails because park_time_limitation() may shorten event_time of placed events.
     charging_events["profile_row_index"] = charging_events.index
     charging_events["charging_use_case"] = charging_events["charging_use_case"].where(
         charging_events["charging_use_case"].notna(), charging_events["use_case"]
     )
-    # A plain, Gemeinde-local sequential int - not exposed anywhere outside
-    # this one run_de.py process (the actual target-format event_id is a
-    # separate, globally-assigned scheme built later in restructure_output.py
-    # - see its module docstring). Only ever used as a merge/isin key within
-    # this Gemeinde's own processing (run_de.py's _write_vehicle_profiles),
-    # so uniqueness is all it needs, not a human-readable AGS-prefixed
-    # string. A Python list comprehension doing per-row string formatting
-    # here was a genuine bottleneck for a megacity - Berlin 2037 alone has on
-    # the order of 100M+ charging-event rows (849,190 vehicles x ~170
-    # events/vehicle on average, per the 2024 nationwide run's ratio).
+    # Gemeinde-local sequential int, used only as a merge/isin key within this Gemeinde's processing; the
+    # global event_id of the output is assigned later in restructure_output.py. Built vectorized because
+    # per-row string formatting is too slow for megacities.
     charging_events["event_id"] = np.arange(len(charging_events), dtype=np.int64)
     charging_events = charging_events.reset_index(drop=True)
 

@@ -1,8 +1,13 @@
-"""Builds a summary table of installed charging infrastructure and energy
-throughput per use case, broken down by RegioStaR7 type and once for
-Germany as a whole - from an already-completed run_de.py result directory's
-result_summary_DE.csv (per-Gemeinde x use-case charging_points/energy/
-installed_power), joined against each Gemeinde's RegioStaR7 type.
+"""Summarise installed charging infrastructure and energy throughput per use case.
+
+The summary is broken down by RegioStaR7 type and once for Germany as a whole. It is built from the
+result_summary_DE.csv of a completed run_de.py result directory (per-Gemeinde x use-case
+charging_points / energy / installed_power), joined against each Gemeinde's RegioStaR7 type taken from
+the vehicle input workbook.
+
+Pipeline position: post-processing of the raw run output. build_summary() is also imported by
+build_evaluation_report.py, which writes it as the first sheet of evaluation_report.xlsx. RS7_CODE and
+SIMULATED_DAYS are shared constants.
 
 Usage:
     python summarize_by_rs7.py --result_dir results/_DE_26-08-25_122428 \
@@ -27,39 +32,56 @@ RS7_CODE = {
     "LR_Klein": (77, "Kleinstädtischer, dörflicher Raum (Ländliche Region)"),
 }
 
-# Same translation restructure_output.py applies to the consolidated tables'
-# own use_case column (USE_CASE_SPEC_NAMES there) - duplicated here rather
-# than imported to avoid a circular import (restructure_output.py itself
-# imports build_evaluation_report.py, which imports this module). Without
-# it, this sheet's Use_Case values (run_de.py's own internal names) didn't
-# match the Kennzahlen/Auslastung sheets (spec names, from the consolidated
-# tables) - same data, two vocabularies in one workbook, and any join across
-# sheets by use case failed silently.
+# Maps run_de.py's internal use-case names to the spec names used in the consolidated tables.
+# Duplicated from restructure_output.py (USE_CASE_SPEC_NAMES) rather than imported, to avoid a circular
+# import (restructure_output.py imports build_evaluation_report.py, which imports this module). Keep both
+# in sync so all sheets of the workbook share one vocabulary.
 USE_CASE_SPEC_NAMES = {
     "hpc_urban": "urban_fast",
     "hpc_highway": "highway_fast",
     "public": "street",
 }
 
-# SimBEV pool profiles cover a full simulated year - used to turn total
-# energy into a daily average. Not derived per-Gemeinde because event
-# horizons vary slightly (last event of the year vs. simulation_steps
-# rounding); 365 is the standard SimBEV run length this pool was built for.
+# SimBEV pool profiles cover a full simulated year; used to turn annual energy into a daily average.
+# Fixed rather than derived per Gemeinde because event horizons vary slightly between Gemeinden.
 SIMULATED_DAYS = 365
 
 
 def build_summary(result_dir: pathlib.Path, vehicle_input_file: str) -> pd.DataFrame:
+    """Aggregate result_summary_DE.csv by RegioStaR7 type and use case, plus a Germany-wide total.
+
+    Reads per-Gemeinde x use-case rows, renames run_de.py use-case names to the spec names, attaches
+    each Gemeinde's RegioStaR7 type via its AGS, sums charging points, grid-side energy and installed
+    power per (RegioStaR7, use case) and appends one "DE_gesamt" row per use case (rs7_id 0).
+    Rows whose AGS has no RegioStaR7 match are reported with a warning and excluded.
+
+    Parameters
+    ----------
+    result_dir : pathlib.Path
+        run_de.py result directory containing ``result_summary_DE.csv``.
+    vehicle_input_file : str
+        Vehicle input workbook (e.g. ``scenario/input_vehicles_2024.xlsx``) that maps each AGS to its
+        RegioStaR7 type, read through ``vehicle_input.load_municipality_demand``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per (RegioStaR7, Use_Case), sorted by rs7_id and Use_Case, with columns RegioStaR7,
+        rs7_id, RegioStaR7_Bezeichnung, Use_Case, Ladepunkte, Energie_Netz_kWh_Jahr (kWh per year),
+        Energie_Netz_kWh_pro_Tag (kWh per day), Auslastung_Netz_kWh_pro_LP_Tag (kWh per charging
+        point and day) and Installierte_Leistung_kW (kW).
+
+    Notes
+    -----
+    - All energy columns are grid-side energy (including charging losses), not the battery-side
+      chargingdemand_battery_kWh of the consolidated ev_event table. The two differ by the charging
+      efficiency, hence the explicit "Netz" in the column names.
+    """
     summary = pd.read_csv(result_dir / "result_summary_DE.csv", dtype={"AGS": str})
-    # A result_summary_DE.csv produced by a run_de.py older than the energy-
-    # naming fix (grid vs. battery energy, see run_de.py's results_summary
-    # comment) still has the old bare "energy" column - e.g. 2037's raw run
-    # predates that fix even though this file doesn't. Accept both so an
-    # already-completed raw run doesn't need to be redone just to consolidate.
+    # Accept result files from older run_de.py versions that still name the grid-side column "energy".
     if "energy" in summary.columns and "energy_grid_kWh" not in summary.columns:
         summary = summary.rename(columns={"energy": "energy_grid_kWh"})
-    # Match the consolidated tables' vocabulary (see USE_CASE_SPEC_NAMES
-    # above) - result_summary_DE.csv still carries run_de.py's own internal
-    # names (public/hpc_urban/hpc_highway).
+    # result_summary_DE.csv carries run_de.py's internal use-case names; translate to the spec names.
     summary["use_case"] = summary["use_case"].map(lambda u: USE_CASE_SPEC_NAMES.get(u, u))
 
     demand_df = vi.load_municipality_demand(vehicle_input_file)
@@ -86,18 +108,8 @@ def build_summary(result_dir: pathlib.Path, vehicle_input_file: str) -> pd.DataF
 
     result = pd.concat([by_rs7, de_total], ignore_index=True)
     result["energy_pro_tag_kwh"] = (result["energy_grid_kWh"] / SIMULATED_DAYS).round(1)
-    # Auslastung: durchschnittlich pro Tag je Ladepunkt verladene Energiemenge
-    # (Gesamtenergie / Ladepunkte / 365) - ein Nutzungsgrad-Indikator, nicht
-    # nur eine absolute Energiemenge. 0 statt inf/NaN, falls ein use_case in
-    # diesem RS7-Typ keine Ladepunkte hat (kann bei der DE_gesamt-Zeile eines
-    # sonst leeren use_case theoretisch vorkommen).
-    # Alle drei Energie-Spalten hier sind NETZ-seitige Energie (inkl.
-    # Ladeverlusten, aus SimBEVs "energy_grid" - siehe run_de.py's
-    # results_summary-Kommentar), nicht die BATTERIE-seitige
-    # chargingdemand_battery_kWh aus den konsolidierten ev_event-Tabellen. Beide
-    # unterscheiden sich um den Ladewirkungsgrad (~1/0.9 bundesweit 2024) -
-    # das ist kein Fehler, aber die beiden Größen dürfen nicht ungekennzeichnet
-    # vermischt werden, deshalb das explizite "_Netz_" im Spaltennamen.
+    # Utilisation indicator: average grid-side energy per charging point and day. Set to 0 instead of
+    # inf/NaN when a use case has no charging points in an RS7 type.
     result["auslastung_kwh_pro_lp_tag"] = (
         result["energy_grid_kWh"] / result["charging_points"] / SIMULATED_DAYS
     ).replace([float("inf"), -float("inf")], 0).fillna(0).round(2)
@@ -117,6 +129,7 @@ def build_summary(result_dir: pathlib.Path, vehicle_input_file: str) -> pd.DataF
 
 
 def main():
+    """Parse the command line, build the summary and write it as .xlsx (sheet "Ladeinfrastruktur") or CSV."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)
     parser.add_argument("--vehicle_input_file", default="scenario/input_vehicles_2024.xlsx")

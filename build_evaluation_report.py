@@ -1,26 +1,24 @@
-"""Builds the nationwide evaluation report from a completed restructure_output.py
-result (results/normalized_DE/) as one Excel workbook with three sheets:
+"""Build the nationwide evaluation report (Excel workbook) from consolidated results.
 
-  RS7_Zusammenfassung - Ladepunkte/Energie(Jahr+Tag)/installierte Leistung,
-                         je RegioStaR7-Typ x Use-Case, + DE gesamt
-                         (from the run_de.py result_summary_DE.csv)
-  Kennzahlen          - Anzahl Fahrzeuge/Events je RegioStaR7-Typ + DE gesamt,
-                         Anzahl Ladeevents/Standorte je Use-Case (DE gesamt)
-  Angeschlossene_Leistung_kW / Auslastung_Anzahl - nationwide connected-
-                         capacity curve (station_charging_capacity summed
-                         over every plugged-in session, NOT the actual power
-                         drawn - a session's real draw tapers as it
-                         approaches full SoC, so this is an upper bound, not
-                         a load measurement) and concurrent-session-count
-                         curve, for one representative week, je Use-Case, as
-                         data + chart. Sheet renamed from "Auslastung_kW" -
-                         that name implied real load/utilization, which this
-                         isn't (confirmed: ~11.5x the mean charging power the
-                         same data's own annual energy implies).
+Input is a completed run_de.py result directory plus the normalized tables written by
+restructure_output.py (results/normalized_DE/). The workbook has these sheets:
 
-Only meant to run when [analysis] run_evaluation = true in config_DE.cfg -
-see run_de.py/restructure_output.py for the flag check; this module is the
-implementation, callable standalone for re-runs/testing.
+  RS7_Zusammenfassung - charging points, energy (per year and per day) and installed power per
+                        RegioStaR7 type x use case, plus Germany total (from result_summary_DE.csv,
+                        see summarize_by_rs7.py).
+  Kennzahlen          - number of vehicles and events per RegioStaR7 type plus Germany total, and
+                        number of charging events and locations per use case (Germany total).
+  Angeschlossene_Leistung_kW / Auslastung_Anzahl - nationwide curves for one representative week
+                        per use case: the connected nominal capacity (station_charging_capacity
+                        summed over all plugged-in sessions, with a chart) and the number of
+                        concurrent sessions.
+
+The power curve is an upper bound, not a load measurement: the real draw of a session tapers as the
+battery approaches full SoC.
+
+Only meant to run when ``[analysis] run_evaluation = true`` in config_DE.cfg (checked by
+run_de.py / restructure_output.py); this module holds the implementation and can also be run
+standalone for re-runs and testing.
 
 Usage:
     python build_evaluation_report.py --result_dir results/_DE_26-08-25_122428 \
@@ -41,21 +39,43 @@ from openpyxl.chart import LineChart, Reference
 import vehicle_input as vi
 from summarize_by_rs7 import RS7_CODE, build_summary, SIMULATED_DAYS
 
-# One representative week, chosen away from year boundaries (avoids New
-# Year's Day / partial-week edge effects). 96 timesteps/day (15-min).
+# One representative week, chosen away from the year boundaries to avoid New Year's Day and partial-week
+# effects. 96 time steps per day (15 min each).
 WEEK_START_STEP = 100 * 96
 WEEK_END_STEP = WEEK_START_STEP + 7 * 96
-# Generous margin so events that START before the week but overlap into it
-# (e.g. a multi-day depot/home charging session) aren't cut off - covers
-# sessions up to 100h long, comfortably above any realistic charging event.
+# Look-back margin (time steps) so that events starting before the week but overlapping into it (e.g.
+# multi-day depot or home sessions) are not cut off; 400 steps = 100 h.
 MARGIN_STEPS = 400
 
 
 def build_kennzahlen(normalized_dir: pathlib.Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    # ev_pool is profile-level (one row per distinct EV/SimBEV profile, see
-    # restructure_output.py's module docstring) - the actual sampled vehicle
-    # count comes from ev_mapping_ev_municipality (one row per instance),
-    # joined back to ev_pool just for rs7_id.
+    """Compute the key-figure tables of the "Kennzahlen" sheet.
+
+    Table A counts sampled vehicle instances and their charging events per RegioStaR7 type (plus a
+    DE total row). Table B counts placed charging events and distinct locations per use case.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the normalized parquet tables (ev_pool, ev_mapping_ev_municipality, ev_event,
+        ev_mapping_event_location).
+
+    Returns
+    -------
+    tuple of pandas.DataFrame
+        ``(table_a, table_b)``. table_a has columns rs7_id, RegioStaR7, RegioStaR7_Bezeichnung,
+        Anzahl_Fahrzeuge, Anzahl_Events_gesamt (sorted by rs7_id, DE total has rs7_id 0). table_b has
+        columns Use_Case, Anzahl_Ladeevents, Anzahl_Standorte.
+
+    Notes
+    -----
+    - ev_event stores each distinct profile's events once, so the events per instance are looked up
+      through ev_id; the vehicle count comes from ev_mapping_ev_municipality (one row per instance).
+    - ev_mapping_event_location is processed in batches; its row count (billions at 2037/2045 scale)
+      must never be materialised at once.
+    """
+    # ev_pool is profile-level; the sampled vehicle count comes from ev_mapping_ev_municipality
+    # (one row per instance), joined back to ev_pool only to get rs7_id.
     pool = pd.read_parquet(normalized_dir / "ev_pool.parquet", columns=["ev_id", "rs7_id"])
     mapping_muni = pd.read_parquet(normalized_dir / "ev_mapping_ev_municipality.parquet", columns=["id", "ev_id"])
     rs7_id_to_label = {v[0]: k for k, v in RS7_CODE.items()}
@@ -64,10 +84,7 @@ def build_kennzahlen(normalized_dir: pathlib.Path) -> tuple[pd.DataFrame, pd.Dat
     instances = mapping_muni.merge(pool, on="ev_id", how="left")
     vehicles_per_rs7 = instances.groupby("rs7_id").size().rename("Anzahl_Fahrzeuge")
 
-    # Each sampled vehicle instance's own event count = however many rows
-    # its (shared, only stored once) EV/pool profile has in ev_event - far
-    # cheaper than the old fully-duplicated design, since ev_event holds
-    # each distinct profile's events exactly once.
+    # Events per instance = number of ev_event rows of its (shared) pool profile.
     ev_id_col = pd.read_parquet(normalized_dir / "ev_event.parquet", columns=["ev_id"])["ev_id"]
     events_per_profile = ev_id_col.value_counts()
     del ev_id_col
@@ -86,26 +103,14 @@ def build_kennzahlen(normalized_dir: pathlib.Path) -> tuple[pd.DataFrame, pd.Dat
     table_a = table_a[["rs7_id", "RegioStaR7", "RegioStaR7_Bezeichnung", "Anzahl_Fahrzeuge", "Anzahl_Events_gesamt"]]
     table_a = table_a.sort_values("rs7_id").reset_index(drop=True)
 
-    # Ladeevents/Standorte je Use-Case - DE gesamt only (not split by RS7):
-    # attributing a location back to a RegioStaR7-Typ would need tracing
-    # location -> vehicle across the full mapping table; not needed for what
-    # was asked ("Anzahl der Events gesamt" as the guiding example). Each
-    # mapping-table row is already one distinct real placement (one vehicle
-    # instance's one charging event at one location), and carries its own
-    # use_case directly (denormalized from ev_charging_location), so a plain
-    # row count/groupby is "Anzahl Ladeevents" directly - no join needed.
+    # Charging events and locations per use case, Germany total only (not split by RS7). Each mapping row
+    # is one real placement and carries its own use_case, so a row count per use_case is the number of
+    # charging events.
     #
-    # Read/aggregated in row-group batches rather than via a single
-    # groupby(...).agg(nunique=...) call: pandas' nunique implementation
-    # combines (use_case, location_id) into one int64 "group index" array
-    # sized to the FULL row count (get_group_index in pandas/core/sorting.py)
-    # to compute it - for the 2045 nationwide mapping table (~5.05 billion
-    # rows) that one array alone needs ~37.6 GiB and OOM-crashes here. Row
-    # count scales with vehicle instances, not with the actual number of
-    # distinct (use_case, location_id) pairs (a few 10s of millions at most,
-    # bounded by distinct locations x use_cases), so accumulating a running
-    # deduplicated set across batches - never materializing a full-row-count
-    # array - stays within a few GB regardless of table size.
+    # Aggregated in batches instead of groupby(...).agg(nunique=...): pandas builds a group-index array
+    # of the full row count for nunique, which runs out of memory for billions of mapping rows. The
+    # number of distinct (use_case, location_id) pairs is far smaller, so a running deduplicated
+    # accumulator keeps memory independent of the table size.
     mapping_path = normalized_dir / "ev_mapping_event_location.parquet"
     parquet_file = pq.ParquetFile(mapping_path)
     ladeevents_by_use_case = pd.Series(dtype="int64")
@@ -115,9 +120,8 @@ def build_kennzahlen(normalized_dir: pathlib.Path) -> tuple[pd.DataFrame, pd.Dat
         ladeevents_by_use_case = ladeevents_by_use_case.add(
             chunk["use_case"].value_counts(), fill_value=0)
         distinct_pairs_parts.append(chunk.drop_duplicates())
-        # Re-dedupe the accumulator itself once it grows past a threshold, so
-        # a long run of batches can't let it creep back up toward the full
-        # row count before the final dedupe at the end.
+        # Re-deduplicate the accumulator once it grows past a threshold so it cannot creep up toward the
+        # full row count.
         if len(distinct_pairs_parts) > 1 and sum(len(p) for p in distinct_pairs_parts) > 20_000_000:
             distinct_pairs_parts = [pd.concat(distinct_pairs_parts, ignore_index=True).drop_duplicates()]
     distinct_pairs = pd.concat(distinct_pairs_parts, ignore_index=True).drop_duplicates()
@@ -133,17 +137,36 @@ def build_kennzahlen(normalized_dir: pathlib.Path) -> tuple[pd.DataFrame, pd.Dat
 
 
 def build_load_curve(normalized_dir: pathlib.Path) -> pd.DataFrame:
-    # ev_event holds each distinct EV/pool profile's events only once - a
-    # given event_id can be "used" by many sampled vehicle instances (each
-    # potentially placed at a different real-world location/use_case), so
-    # the actual per-instance charging sessions for the load curve come from
-    # expanding through ev_mapping_event_location below, not from this table
-    # directly. park_start_timesteps/park_time_timesteps (not event_start/
-    # event_time - restructure_output.py drops those as redundant with the
-    # park_*/drive_* split) are 0 for driving rows and equal to the original
-    # event_start/event_time for charging rows, which is exactly what's
-    # needed here since we only care about charging (nominal_charging_
-    # capacity_kW > 0) events anyway.
+    """Compute the connected-capacity and concurrent-session curves of one representative week.
+
+    Selects the charging events (nominal_charging_capacity_kW > 0) that overlap the week
+    [WEEK_START_STEP, WEEK_END_STEP), expands them to one row per real vehicle-instance placement via
+    ev_mapping_event_location, and builds per use case a difference array (+value at session start,
+    -value at session end) whose cumulative sum is the curve. Sessions already running at the start of
+    the week are added to a baseline at step 0 instead of being treated as fresh starts.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the normalized parquet tables (ev_event, ev_mapping_event_location).
+
+    Returns
+    -------
+    tuple of pandas.DataFrame
+        ``(power_curve, count_curve)``, each with one row per 15-min step of the week (timestep 0..671),
+        a ``timestep`` column and one column per use case. power_curve holds the summed
+        station_charging_capacity of all plugged-in sessions in kW (nominal, not actual draw) and has an
+        additional string column timestamp_in_week; count_curve holds the number of concurrent sessions.
+
+    Notes
+    -----
+    - The return annotation says ``pd.DataFrame`` but the function returns a tuple.
+    - The mapping table is streamed in batches and filtered with ``pc.is_in`` because it can hold
+      billions of rows.
+    """
+    # ev_event stores each profile's events once, so the per-instance sessions come from expanding
+    # through ev_mapping_event_location below. park_start/park_time_timesteps equal the original
+    # event_start/event_time for charging rows, which is all that is needed here.
     event_cols = pd.read_parquet(
         normalized_dir / "ev_event.parquet",
         columns=["event_id", "park_start_timesteps", "park_time_timesteps", "nominal_charging_capacity_kW"],
@@ -155,14 +178,8 @@ def build_load_curve(normalized_dir: pathlib.Path) -> pd.DataFrame:
         "nominal_charging_capacity_kW": "station_charging_capacity",
     })
 
-    # Streamed rather than read_parquet(...) + isin() on the whole table:
-    # ev_mapping_event_location.parquet is the biggest table in the delivery
-    # (5+ billion rows at 2037/2045 scale), but event_cols above is already
-    # narrowed to one week's worth of events - reading the whole mapping
-    # table into pandas just to immediately throw away all but that narrow
-    # slice held the full table in memory for a filter result that's tiny
-    # by comparison. iter_batches + pc.is_in() per ~20M-row batch keeps only
-    # matching rows, so peak memory is one batch plus the (small) result.
+    # Stream the (huge) mapping table and keep only the rows of this week's events, so peak memory is one
+    # batch plus the small result.
     wanted_ids = pa.array(event_cols["event_id"].to_numpy())
     matched_batches = []
     parquet_file = pq.ParquetFile(normalized_dir / "ev_mapping_event_location.parquet")
@@ -173,11 +190,8 @@ def build_load_curve(normalized_dir: pathlib.Path) -> pd.DataFrame:
     mapping = (pa.Table.from_batches(matched_batches).to_pandas() if matched_batches
                else pd.DataFrame({"event_id": pd.array([], dtype="int64"), "use_case": pd.array([], dtype="object")}))
 
-    # One row per real vehicle-instance placement (same event_id can appear
-    # multiple times here, once per instance sharing that profile) - exactly
-    # what the load curve needs to reflect actual vehicle count. use_case is
-    # already on the mapping table (denormalized from ev_charging_location),
-    # so no further join is needed.
+    # One row per real vehicle-instance placement (the same event_id repeats once per instance sharing
+    # that profile); use_case comes from the mapping table.
     week_events = mapping.merge(event_cols, on="event_id", how="inner")
 
     n_steps = WEEK_END_STEP - WEEK_START_STEP
@@ -187,21 +201,15 @@ def build_load_curve(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
     for uc in use_cases:
         sub = week_events[week_events["use_case"] == uc]
-        # True (unclipped) relative start/end - events starting before the
-        # window (rel_start < 0, kept via MARGIN_STEPS above) are already
-        # mid-session at t=0. Clipping start to 0 before computing end (as an
-        # earlier version of this did) would discard how much of the event
-        # is already over, and worse, made every carried-over session LOOK
-        # like it started fresh at t=0 - a spurious pile-up-then-decay spike
-        # at the very start of the week that isn't real charging behaviour.
-        # Fix: sessions already active at t=0 add straight to a baseline
-        # (no synthetic "start" event), and only get an "end" diff when they
-        # actually finish within the window.
+        # Use the unclipped start/end relative to the week. Sessions with rel_start < 0 are already
+        # running at t=0: they go straight into a baseline (no synthetic start event) and only get an end
+        # diff if they finish inside the window. Clipping the start to 0 would make them look freshly
+        # started and create a spurious spike at the beginning of the week.
         rel_start = sub["event_start"].to_numpy() - WEEK_START_STEP
         rel_end = rel_start + sub["event_time"].to_numpy()
         power = sub["station_charging_capacity"].to_numpy()
 
-        overlaps = rel_end > 0  # already-filtered via MARGIN_STEPS, but be safe
+        overlaps = rel_end > 0  # normally already guaranteed by the MARGIN_STEPS filter; kept as a safeguard
         rel_start, rel_end, power = rel_start[overlaps], rel_end[overlaps], power[overlaps]
 
         already_active = rel_start < 0
@@ -234,6 +242,23 @@ def build_load_curve(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def write_report(result_dir: pathlib.Path, normalized_dir: pathlib.Path, vehicle_input_file: str, out_path: pathlib.Path):
+    """Build all tables and write them as the evaluation workbook, including a line chart.
+
+    Sheets written: RS7_Zusammenfassung, Kennzahlen (table A at the top, table B below it),
+    Angeschlossene_Leistung_kW (with a line chart of the use-case columns below the data) and
+    Auslastung_Anzahl.
+
+    Parameters
+    ----------
+    result_dir : pathlib.Path
+        run_de.py result directory containing result_summary_DE.csv.
+    normalized_dir : pathlib.Path
+        Directory with the normalized parquet tables written by restructure_output.py.
+    vehicle_input_file : str
+        Vehicle input workbook mapping each AGS to its RegioStaR7 type.
+    out_path : pathlib.Path
+        Target .xlsx file.
+    """
     rs7_summary = build_summary(result_dir, vehicle_input_file)
     kennzahlen_a, kennzahlen_b = build_kennzahlen(normalized_dir)
     power_curve, count_curve = build_load_curve(normalized_dir)
@@ -245,10 +270,8 @@ def write_report(result_dir: pathlib.Path, normalized_dir: pathlib.Path, vehicle
         start_b = len(kennzahlen_a) + 3
         kennzahlen_b.to_excel(writer, index=False, sheet_name="Kennzahlen", startrow=start_b)
 
-        # "Angeschlossene_Leistung_kW", not "Auslastung_kW" - the curve sums
-        # station_charging_capacity (nominal/rated) for every plugged-in
-        # session, not the actual power drawn, so "Auslastung" (utilization/
-        # load) overstated what this shows (see module docstring).
+        # The sheet name says "connected power" because the curve sums nominal capacity, not the real load
+        # (see module docstring); build_dataset_report.py looks the sheet up by this name.
         power_curve.to_excel(writer, index=False, sheet_name="Angeschlossene_Leistung_kW")
         count_curve.to_excel(writer, index=False, sheet_name="Auslastung_Anzahl")
 
@@ -270,6 +293,7 @@ def write_report(result_dir: pathlib.Path, normalized_dir: pathlib.Path, vehicle
 
 
 def main():
+    """Parse the command line and write the evaluation workbook."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)
     parser.add_argument("--normalized_dir", required=True)

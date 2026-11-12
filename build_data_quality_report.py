@@ -1,15 +1,15 @@
-"""Post-consolidation data-quality report: cross-checks the target-format
-tables restructure_output.py just wrote (ev_event, ev_mapping_ev_municipality,
-ev_mapping_event_location) for the kind of gaps that don't surface as a
-crash - a charging event nobody ever placed, sitting quietly with no location.
+"""Build the post-consolidation data-quality report (self-contained HTML).
 
-Started from a manual investigation this session: 1.3% of all charging events
-in the 2024 nationwide run had no location at all, ranging from ~0.1%
-(home_apartment/home_detached/highway_fast - already had a synthetic-center
-fallback, or don't need one) to 8.1% (retail) - traced to Gemeinden with zero
-real candidate locations of that kind. Runs automatically after every
-consolidation (see restructure_output.py's own call), so a regression shows
-up in the very next run instead of needing another manual investigation.
+Cross-checks the normalized tables written by restructure_output.py (ev_event,
+ev_mapping_ev_municipality, ev_mapping_event_location, ev_charging_location) for problems that do
+not surface as a crash, e.g. a charging event that was never placed at a location. The checks are:
+placement gaps per use case, zero-power events, referential integrity of location_id, battery-side
+energy balance, the is_synthetic_location flag, candidate_uid consistency, event versus location use
+case mismatches, and locations without capacity.
+
+Pipeline position: runs automatically after every consolidation (called from restructure_output.py).
+build_dataset_report.py reuses build_placement_gap_table() and build_zero_power_table(). The large
+mapping table (billions of rows) is only ever streamed in batches, never loaded as a whole.
 
 Usage:
     python build_data_quality_report.py --normalized_dir results/normalized_DE_2024 \
@@ -28,22 +28,40 @@ import run_de
 
 
 def _read_columns(path: pathlib.Path, columns: list) -> pd.DataFrame:
+    """Read only the given columns of a parquet file into a DataFrame."""
     return pq.read_table(path, columns=columns).to_pandas()
 
 
 def _has_column(path: pathlib.Path, column: str) -> bool:
+    """Return True if the parquet file's schema contains the column (reads the footer only)."""
     return column in pq.ParquetFile(path).schema_arrow.names
 
 
 def build_placement_gap_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
-    """Per charging_use_case: how many charging-event INSTANCES (not
-    distinct profile events - a shared profile's event can be placed for
-    some drawing vehicles and not others) are missing a location.
+    """Count, per charging_use_case, the charging-event instances that have no location.
 
-    expected = for every charging event_id, how many times its ev_id (pool
-    profile) was drawn nationwide (ev_mapping_ev_municipality) - every draw
-    needs that event placed once. actual = how many rows actually reference
-    that event_id in ev_mapping_event_location.
+    Instances are counted, not distinct profile events: a shared profile's event can be placed for
+    some drawing vehicles and not for others. "expected" is, for every charging event_id (nominal
+    capacity > 0), the number of times its ev_id (pool profile) was drawn nationwide in
+    ev_mapping_ev_municipality, because every draw needs the event placed once. "actual" is the number
+    of rows referencing that event_id in ev_mapping_event_location.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with ev_event, ev_mapping_ev_municipality and ev_mapping_event_location parquet files.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per charging_use_case (NaN kept as its own group), sorted by missing_pct descending,
+        with columns charging_use_case, expected, actual, missing, distinct_events,
+        distinct_events_with_gap, missing_pct (percent of expected).
+
+    Notes
+    -----
+    - event_id must be a dense non-negative integer counter (as assigned by restructure_output.py),
+      because the placement counts are accumulated in an array indexed by event_id.
     """
     ev = _read_columns(normalized_dir / "ev_event.parquet",
                         ["event_id", "ev_id", "nominal_charging_capacity_kW", "charging_use_case"])
@@ -54,21 +72,10 @@ def build_placement_gap_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
     draws_per_ev = muni["ev_id"].value_counts()
     del muni
 
-    # Streamed rather than _read_columns(...) + value_counts() on the whole
-    # column: ev_mapping_event_location.parquet is the biggest table in the
-    # delivery (5+ billion rows at 2037/2045 scale) - materializing its
-    # event_id column in one shot before counting holds the full row count
-    # in memory for a result that's bounded by distinct event_id (~72M) -
-    # the difference between reading ~40GB and processing it in ~20M-row
-    # slices that get discarded as they go. This is the same class of fix
-    # already applied to build_evaluation_report.py's Kennzahlen table.
-    # np.bincount, not repeated pd.Series.add(fill_value=0) across ~250+
-    # 20M-row batches: that accumulation was observed to raise "cannot
-    # reindex on an axis with duplicate labels" at 2037/2045 scale (works
-    # fine at 2024 scale) - event_id is a dense, non-negative counter
-    # assigned by restructure_output.py, so bincount sums per-batch counts
-    # by plain integer-array indexing with no pandas index-alignment
-    # involved at all, sidestepping whatever accumulates into that bug.
+    # Stream the mapping table (billions of rows at 2037/2045 scale) in batches instead of loading the
+    # whole event_id column. np.bincount over the dense event_id counter is used rather than repeated
+    # pd.Series.add(fill_value=0), which raised "cannot reindex on an axis with duplicate labels" over
+    # many batches at nationwide scale.
     max_event_id = int(charging["event_id"].max())
     actual_counts = np.zeros(max_event_id + 1, dtype=np.int64)
     parquet_file = pq.ParquetFile(normalized_dir / "ev_mapping_event_location.parquet")
@@ -93,13 +100,23 @@ def build_placement_gap_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def build_zero_power_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
-    """Rows that came from the raw SimBEV profile carrying a real
-    charging_use_case tag despite zero actual station_charging_capacity - a
-    parked-but-not-charging stop at that kind of site, or a degenerate/
-    clipped session (see restructure_output.py's own charging_use_case
-    nulling for these - this table reports what got nulled, not raw rows
-    still tagged that way, since by the time this report runs they no
-    longer carry a charging_use_case at all).
+    """Count ev_event rows that are parked (park time > 0) but have zero nominal charging capacity.
+
+    These rows come from the raw SimBEV profile with a charging_use_case tag but no charging power: a
+    stop at a charging-capable site without charging, or a degenerate or clipped session.
+    restructure_output.py clears their charging_use_case, so this table reports what was cleared, not
+    rows that are still tagged.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the ev_event parquet file.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns location (the event's location type from the raw profile, NaN kept as its own group)
+        and n_rows, sorted by n_rows descending.
     """
     ev = _read_columns(normalized_dir / "ev_event.parquet",
                         ["nominal_charging_capacity_kW", "location", "park_time_timesteps"])
@@ -109,19 +126,27 @@ def build_zero_power_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def build_referential_integrity_stats(normalized_dir: pathlib.Path) -> dict:
-    """Both directions of location_id <-> placement referential integrity -
-    nothing enforces this outside a real foreign key, so it's worth checking
-    after every load rather than assuming it (see the 2024 delivery review
-    that first flagged this as something to keep watching)."""
+    """Check location_id referential integrity between locations and placements in both directions.
+
+    Parquet files have no foreign keys, so the check is done explicitly: locations without any placement
+    ("unused") and placements pointing at a location_id missing from ev_charging_location ("dangling").
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with ev_charging_location and ev_mapping_event_location parquet files.
+
+    Returns
+    -------
+    dict
+        Keys n_locations, n_unused_locations, n_dangling_location_ids (ints) and dangling_sample (up to
+        10 sorted dangling ids).
+    """
     locations = _read_columns(normalized_dir / "ev_charging_location.parquet", ["location_id"])
     all_ids = set(locations["location_id"].to_numpy())
 
-    # Streamed for the same reason as build_placement_gap_table's event_id
-    # count above: this column alone is 5+ billion rows at 2037/2045 scale,
-    # but the actual answer is bounded by distinct location_id (tens of
-    # millions at most) - accumulating a Python set chunk-by-chunk via
-    # iter_batches never holds more than one ~20M-row batch plus the
-    # (much smaller, distinct-only) running set at once.
+    # Streamed in batches; memory is bounded by the number of distinct location_ids, not by the
+    # (billions of) mapping rows.
     used_ids = set()
     parquet_file = pq.ParquetFile(normalized_dir / "ev_mapping_event_location.parquet")
     for batch in parquet_file.iter_batches(columns=["location_id"], batch_size=20_000_000):
@@ -141,14 +166,29 @@ def build_referential_integrity_stats(normalized_dir: pathlib.Path) -> dict:
 
 
 def build_energy_balance_stats(normalized_dir: pathlib.Path) -> dict:
-    """Profile-level chargingdemand_battery_kWh (battery-side, into the
-    battery) should sit very close to consumption_kWh (battery-side, out of
-    the battery) summed nationwide - a large drift would mean the SoC-based
-    sign-split in restructure_output.py's _derive_target_event_columns is no
-    longer balancing. Both are battery-side by construction (see that
-    function's own docstring) - this is NOT the same comparison as the
-    grid-side vs battery-side energy gap documented in run_de.py's
-    results_summary/energy_grid_kWh comment; don't confuse the two."""
+    """Compare nationwide battery-side charging demand with battery-side consumption.
+
+    The profile-level sums of chargingdemand_battery_kWh (into the battery) and consumption_kWh (out of
+    the battery) should be very close. A large difference would mean that the SoC-based sign split in
+    restructure_output.py (_derive_target_event_columns) no longer balances.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the ev_event parquet file.
+
+    Returns
+    -------
+    dict
+        Keys total_charge_kWh, total_consumption_kWh (kWh, summed over ev_event profile rows) and
+        diff_pct (absolute difference in percent of consumption).
+
+    Notes
+    -----
+    - Both quantities are battery-side. This is not the grid-side versus battery-side gap
+      (energy_grid_kWh in run_de.py's results), which differs by the charging efficiency.
+    - The sums are per profile row, not weighted by drawn vehicle instances.
+    """
     ev = _read_columns(normalized_dir / "ev_event.parquet", ["chargingdemand_battery_kWh", "consumption_kWh"])
     charge = float(ev["chargingdemand_battery_kWh"].sum())
     consumption = float(ev["consumption_kWh"].sum())
@@ -157,16 +197,27 @@ def build_energy_balance_stats(normalized_dir: pathlib.Path) -> dict:
 
 
 def build_synthetic_location_check(normalized_dir: pathlib.Path) -> dict:
-    """is_synthetic_location should be true for exactly the rows whose
-    candidate_uid starts with either synthetic-center prefix (see run_de.py) -
-    checked here rather than trusted, since this exact flag silently missed
-    one of the two prefixes for the whole 2024 delivery until caught by
-    manual review.
+    """Verify that is_synthetic_location is set for exactly the locations with a synthetic-center uid.
 
-    candidate_uid is absent when restructure_output.py ran with
-    --drop_candidate_uid (the last year in a scenario chain) - this check
-    can't be done without it, so it's skipped rather than crashing the whole
-    report over an intentionally-dropped column."""
+    The flag should be true for every location whose candidate_uid starts with
+    run_de.HPC_HIGHWAY_CENTER_PREFIX or run_de.SYNTHETIC_CENTER_PREFIX.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the ev_charging_location parquet file.
+
+    Returns
+    -------
+    dict
+        Keys available (bool), n_flagged_synthetic, n_expected_synthetic and n_mismatches (ints).
+        If candidate_uid is absent, available is False and all counts are 0.
+
+    Notes
+    -----
+    - candidate_uid is dropped when restructure_output.py ran with --drop_candidate_uid (last year of a
+      scenario chain); the check is then skipped instead of failing.
+    """
     loc_path = normalized_dir / "ev_charging_location.parquet"
     if not _has_column(loc_path, "candidate_uid"):
         return {"available": False, "n_flagged_synthetic": 0, "n_expected_synthetic": 0, "n_mismatches": 0}
@@ -186,21 +237,30 @@ def build_synthetic_location_check(normalized_dir: pathlib.Path) -> dict:
 
 
 def build_candidate_uid_integrity(normalized_dir: pathlib.Path) -> dict:
-    """location_registry.parquet keys locations by (use_case, candidate_uid),
-    not candidate_uid alone - the same raw candidate_uid legitimately
-    appears under more than one use case (e.g. a home_apartment building's
-    uid reused as a nearby public street-charging site is a real, separate
-    deployment - see restructure_output.py's own registry_keys comment,
-    which documents this was collapsed into one shared id by mistake before
-    being fixed). So the real invariant to check is: WITHIN one use_case,
-    does a candidate_uid ever map to more than one location_id - that would
-    mean the same real site got two different ids, which should never
-    happen. Repeats of a candidate_uid ACROSS different use cases are
-    expected and not counted as a conflict here.
+    """Check that, within one use case, a candidate_uid never maps to more than one location_id.
 
-    candidate_uid is absent when restructure_output.py ran with
-    --drop_candidate_uid (the last year in a scenario chain) - skipped rather
-    than crashing the whole report over an intentionally-dropped column."""
+    The location registry keys locations by (use_case, candidate_uid), so the same raw candidate_uid
+    may legitimately appear under several use cases (e.g. a home_apartment building reused as a nearby
+    street-charging site is a separate deployment). The invariant is therefore only checked within a
+    use case: two location_ids for one (use_case, candidate_uid) would mean one real site got two ids.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the ev_charging_location parquet file.
+
+    Returns
+    -------
+    dict
+        Keys available (bool), n_repeated_candidate_uid (candidate_uids occurring in more than one
+        row, across use cases) and n_candidate_uid_with_conflicting_location_id (the real problem
+        count). If candidate_uid is absent, available is False and the counts are 0.
+
+    Notes
+    -----
+    - candidate_uid is dropped when restructure_output.py ran with --drop_candidate_uid (last year of a
+      scenario chain); the check is then skipped instead of failing.
+    """
     loc_path = normalized_dir / "ev_charging_location.parquet"
     if not _has_column(loc_path, "candidate_uid"):
         return {"available": False, "n_repeated_candidate_uid": 0, "n_candidate_uid_with_conflicting_location_id": 0}
@@ -218,24 +278,30 @@ def build_candidate_uid_integrity(normalized_dir: pathlib.Path) -> dict:
 
 
 def build_event_location_category_mismatch(normalized_dir: pathlib.Path) -> pd.DataFrame:
-    """Ladeevents deren eigene charging_use_case (ev_event) von der use_case
-    des Standorts abweicht, auf den sie tatsächlich platziert wurden
-    (ev_mapping_event_location.use_case, vom Standort übernommen) - z.B.
-    urban_fast-Events auf retail-Standorten durch Multi-Use/Fallback-Logik.
-    Kein Fehler, aber Berichte, die nach der Event- statt der Standort-
-    Kategorie gruppieren, liefern für dieselben Daten unterschiedliche
-    Summen je Use Case - hier sichtbar machen statt stillschweigend.
+    """Count placements whose event use case differs from the use case of the location they were placed at.
 
-    Streamed in row-group batches, not a single DataFrame.merge() over the
-    full table - a merge's join indexer is sized by ev_mapping_event_location's
-    own row count (one entry per placement, not per distinct event), which at
-    nationwide 2037 scale is 4.9 BILLION rows: confirmed via a real crash
-    (numpy._core._exceptions._ArrayMemoryError: Unable to allocate 36.8 GiB)
-    right after 2037's from-scratch consolidation had otherwise finished
-    cleanly - this was the only casualty, the six core output tables were
-    already written before this check ever ran. Batch-wise accumulation into
-    a small Counter keeps peak memory bounded by batch_size regardless of how
-    large the mapping table is (2024's much smaller table never hit this)."""
+    Compares the event's own charging_use_case (ev_event) with ev_mapping_event_location.use_case, which
+    is taken from the location, e.g. urban_fast events placed at retail locations through multi-use or
+    fallback logic. This is not an error, but reports that group by event category instead of location
+    category give different sums per use case for the same data, so the mismatch is made visible.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with ev_event and ev_mapping_event_location parquet files.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns charging_use_case (event side), use_case (location side) and n_placements, sorted by
+        n_placements descending. Empty if there is no mismatch.
+
+    Notes
+    -----
+    - The mapping table is streamed in batches and accumulated into a Counter. A single DataFrame.merge()
+      over the full table needs a join indexer of the full row count and runs out of memory at
+      nationwide scale (billions of rows).
+    """
     ev = _read_columns(normalized_dir / "ev_event.parquet", ["event_id", "charging_use_case"])
     ev_use_case = ev.set_index("event_id")["charging_use_case"]
     del ev
@@ -256,9 +322,21 @@ def build_event_location_category_mismatch(normalized_dir: pathlib.Path) -> pd.D
 
 
 def build_zero_capacity_locations(normalized_dir: pathlib.Path) -> pd.DataFrame:
-    """Standorte mit charging_points > 0 aber average_charging_capacity == 0
-    - liefern Punkte ohne Leistung, ein Hinweis auf fehlende Kapazitätsdaten
-    an der Kandidatenquelle statt auf echte 0-kW-Ladepunkte."""
+    """List locations that have charging points but an average charging capacity of 0 kW.
+
+    Such locations provide points without power, which usually indicates missing capacity data at the
+    candidate source rather than real 0 kW charging points.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the ev_charging_location parquet file.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns location_id, use_case and charging_points, sorted by use_case.
+    """
     loc = _read_columns(normalized_dir / "ev_charging_location.parquet",
                          ["location_id", "use_case", "charging_points", "average_charging_capacity"])
     zero = loc[(loc["charging_points"] > 0) & (loc["average_charging_capacity"] == 0)]
@@ -266,10 +344,20 @@ def build_zero_capacity_locations(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def _style_table(df: pd.DataFrame) -> str:
+    """Render a DataFrame as an HTML table with class "data-table" (floats with 4 decimals)."""
     return df.to_html(index=False, border=0, classes="data-table", float_format=lambda x: f"{x:,.4f}")
 
 
 def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
+    """Run all data-quality checks and write them as one self-contained HTML report.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the normalized parquet tables written by restructure_output.py.
+    out_path : pathlib.Path
+        Target HTML file.
+    """
     normalized_dir = pathlib.Path(normalized_dir)
     gap_table = build_placement_gap_table(normalized_dir)
     zero_power_table = build_zero_power_table(normalized_dir)
@@ -449,6 +537,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
 
 
 def main():
+    """Parse the command line and write the data-quality report."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--normalized_dir", required=True)
     parser.add_argument("--out_path", default=None,

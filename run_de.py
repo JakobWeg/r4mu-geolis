@@ -1,16 +1,48 @@
-"""DE-wide entry point: samples charging events per Gemeinde from the SimBEV
-driving-profile pool, restricts data_DE candidate locations to that Gemeinde,
-and runs the existing use_case.py placement logic in parallel across all
-Gemeinden (multiprocessing.Pool).
+"""Nationwide (DE-wide) charging infrastructure allocation, one Gemeinde at a time.
 
-Does not touch/replace __main__.py, which remains the entry point for the
-single-region, pre-simulated-timeseries scenarios (config.cfg,
-config_Berlin.cfg, config_stralsund.cfg, config_office.cfg).
+For every Gemeinde (AGS) the script samples vehicles and their charging events from the pool of SimBEV
+driving profiles (``vehicle_input``), loads the prepared candidate locations of that Gemeinde
+(``data_de_candidates``) and runs the placement logic of ``use_case.py`` (home, work, hpc, retail, public,
+depot). Gemeinden are processed in parallel with a ``multiprocessing.Pool``. The raw per-Gemeinde output is
+consolidated afterwards by ``restructure_output.py``. ``__main__.py`` remains the entry point of the
+single-region scenarios with pre-simulated time series.
 
 Usage:
     python run_de.py --config_file config_DE.cfg
     python run_de.py --config_file config_DE.cfg --limit 20      # quick test
     python run_de.py --config_file config_DE.cfg --ags 08111000 08115001
+
+Command line options:
+    --config_file   Config file name, looked up in ``scenario/`` (default ``config_DE.cfg``).
+    --limit         Process only the first N Gemeinden (testing).
+    --ags           Process only these AGS (8 digits, zero-padded if shorter).
+    --ags_file      Like --ags, but read the whitespace-separated AGS from a file (command lines are too short
+                    for a nationwide list on Windows).
+    --result_dir    Write into this existing ``results/_DE_<timestamp>`` directory instead of creating a new
+                    one, e.g. to re-run single AGS or use cases and merge them into an earlier run. The
+                    existing ``metadata.json`` is kept and the shared scratch directory is not removed.
+
+Configuration file (``parse_config``; sections of ``scenario/config_DE.cfg``):
+    [data]
+        data_dir, scenario_name, vehicle_input_file, vehicle_classes (default: all of
+        ``vehicle_input.CAR_TYPE_COLUMNS``), simbev_pool_dir, municipality_boundaries (VG250 GeoPackage,
+        downloaded if missing), use_existing_infrastructure, existing_infrastructure_xlsx,
+        existing_infrastructure_gpkg, previous_scenario_dir and location_registry_path (both for multi-year
+        chains, empty for the first year).
+    [basic]
+        random_seed, n_workers (0 = ``min(16, cpu_count() - 1)``), multi_use_concept, multi_use_group,
+        use_case_multi_use, flexibility_multi_use, share_office_parking.
+    [use_cases]
+        Boolean switches hpc, public, home, work, retail, depot.
+    [uc_params]
+        charging_time_limit, charging_time_limit_duration, charging_time_limit_start, charging_time_limit_end,
+        work_max_charging_points (0 = no limit), home_detached_max_points (0 = no limit).
+    Other sections and keys (e.g. [analysis], eta_cp) are not read here.
+
+Output in ``results/_DE_<yy-mm-dd_HHMMSS>/``:
+``gemeinden/<ags>/output_*_charging-{locations,events}.parquet`` (raw results per use case),
+``vehicle_profiles/<ags>.parquet``, ``result_summary_DE.csv``, ``metadata.json`` (the parsed config) and
+``gemeinden/<ags>/FAILED_<use_case>.txt`` for every use case that raised an exception.
 """
 import argparse
 import configparser as cp
@@ -37,69 +69,43 @@ import use_case_helpers as uc_helpers
 import vehicle_input as vi
 import utility
 
-# candidate_uid prefix for the synthetic hpc_highway-at-Gemeinde-centroid
-# candidate (see _synthetic_center_candidate) - restructure_output.py imports
-# this same constant to flag these locations as synthetic in the final
-# output, so the two stay in sync rather than duplicating the string. Kept as
-# its own distinct constant (not folded into SYNTHETIC_CENTER_PREFIX below)
-# because it's already baked into every earlier scenario year's own
-# candidate_uid values on disk (2024's hpc_highway synthetic locations use
-# exactly this string) - changing its format would silently break that
-# year's already-registered locations from being recognized by a later
-# year's own carry-forward lookup (see location_registry.py).
+# candidate_uid prefix of the synthetic hpc_highway candidate at the Gemeinde's representative point (see
+# _synthetic_center_candidate). restructure_output.py imports this constant to flag synthetic locations. Kept
+# separate from SYNTHETIC_CENTER_PREFIX: this exact string is stored in the candidate_uids of earlier scenario
+# years, and changing it would break the carry-forward lookup of later years (see location_registry.py).
 HPC_HIGHWAY_CENTER_PREFIX = "hpc_highway_center_"
-# Generic prefix for every OTHER use case's synthetic-centroid fallback (see
-# _synthetic_center_candidate) - new with this fix, so no prior scenario
-# year's output already used a different format that needs preserving.
+# candidate_uid prefix of the synthetic fallback candidate of every other use case.
 SYNTHETIC_CENTER_PREFIX = "synthetic_center_"
 
 
 def _synthetic_center_prefix(use_case: str) -> str:
+    """Return the candidate_uid prefix of the synthetic fallback candidate of ``use_case``."""
     return HPC_HIGHWAY_CENTER_PREFIX if use_case == "hpc_highway" else f"{SYNTHETIC_CENTER_PREFIX}{use_case}_"
 
 
-# Gemeinden above this nationwide vehicle count get throttled to at most
-# MEGACITY_CONCURRENCY concurrent workers (see process_gemeinde) - confirmed
-# via a single Hamburg-scale Gemeinde (629k vehicles, just above this
-# threshold) alone needing ~94GB of committed memory for its full per-vehicle
-# profile/event DataFrames, independent of the availability-matrix fix
-# (use_case_helpers' memmap change) or n_workers. ~26 Gemeinden nationwide
-# exceed this for the 2037 scenario; 2024's demand never reaches it (its own
-# largest Gemeinde is far smaller), so this throttle is simply inactive there.
+# Gemeinden with more sampled vehicles than this are throttled to MEGACITY_CONCURRENCY concurrent workers
+# (see process_gemeinde): the per-vehicle profile/event DataFrames of one such Gemeinde need tens of GB.
 MEGACITY_VEHICLE_THRESHOLD = 100_000
 
-# Flat cap on how many megacity-scale Gemeinden may be processed at once,
-# regardless of each one's own size - a Gemeinde just over
-# MEGACITY_VEHICLE_THRESHOLD is throttled the same as a Berlin/Munich-scale
-# one. Calibrated against the single confirmed data point above (629k
-# vehicles -> ~94GB): two such Gemeinden landing on workers simultaneously
-# (2 x ~94GB) still fits this machine's 256GB with headroom for the other
-# n_workers-2 workers' own (much smaller) Gemeinden plus Windows' own
-# commit-charge overhead; three would not.
+# Flat cap on how many megacity-scale Gemeinden are processed at the same time, independent of their size.
+# Chosen so that this many of them plus the other workers fit into the memory of the target machine.
 MEGACITY_CONCURRENCY = 2
 # Longest time a megacity task waits for a free slot before it starts anyway (see process_gemeinde).
 MEGACITY_SEMAPHORE_TIMEOUT_S = 24 * 3600
 
 
-# Every use case the synthetic-centroid fallback can cover - every one here
-# is a genuine fallback, only reached when that use case's real candidate
-# layer came back completely empty for a given Gemeinde (see each call
-# site's own "if candidates.empty:" check in main()'s per-Gemeinde loop) -
-# see _synthetic_center_candidate's own docstring for why.
+# Use cases for which a synthetic Gemeinde-center candidate is created as a fallback. It is only used
+# when the real candidate layer of that use case is completely empty for a Gemeinde
+# (see _synthetic_center_candidate).
 SYNTHETIC_CENTER_USE_CASES = [
     "hpc_highway", "hpc_urban", "work", "retail", "public", "public_home_street",
     "home_apartment", "home_detached", "depot",
 ]
 
-# Every candidate layer (real or synthetic) carries exactly one weight column,
-# "weight" (see data_de_candidates.LAYER_CONFIG), which every use_case.py
-# function draws by. A synthetic Gemeinde-center candidate therefore only
-# needs weight=1.0; "public_home_street" is the home_apartment layer reused
-# by public()'s home-street side, with its own synthetic-center key so its
-# candidate_uid never collides with home_apartment()'s own fallback for the
-# same Gemeinde (both would otherwise generate the identical
-# "synthetic_center_home_apartment_<ags>" uid for two logically distinct
-# synthetic locations).
+# Every candidate layer carries exactly one weight column, "weight" (see data_de_candidates.LAYER_CONFIG),
+# so a synthetic candidate only needs weight=1.0. "public_home_street" is the home_apartment layer used by
+# public()'s home-street side; it has its own key so that its candidate_uid differs from the one of
+# home_apartment().
 SYNTHETIC_CENTER_EXTRA_COLUMNS = {
     "hpc_urban": {"weight": 1.0},
     "hpc_highway": {"weight": 1.0},
@@ -117,7 +123,7 @@ COLUMNS_OUTPUT_CHARGINGEVENTS = ["event_id", "charging_use_case", "car_type", "e
                                   "energy", "soc_start", "soc_end", "station_charging_capacity",
                                   "location_id", "geometry"]
 
-# which prepared candidate layers each use case needs (see data_de_candidates.LAYER_CONFIG)
+# Prepared candidate layers each use case needs (see data_de_candidates.LAYER_CONFIG).
 USE_CASE_LAYERS = {
     "home": ["home_apartment", "home_detached"],
     "work": ["work"],
@@ -129,6 +135,32 @@ USE_CASE_LAYERS = {
 
 
 def parse_config(config_path) -> dict:
+    """Read the DE-wide config file and return its settings as a flat dictionary.
+
+    Parameters
+    ----------
+    config_path : str or pathlib.Path
+        Path of the ``.cfg`` file (see the module docstring for the sections and keys).
+
+    Returns
+    -------
+    dict
+        One entry per setting, e.g. ``n_workers`` (int), ``vehicle_classes`` (list of str), ``run_<use case>``
+        (bool) and the path settings (str or None if not set). Optional keys fall back to 0, False, None or
+        "default" (``scenario_name``).
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``config_path`` does not exist.
+    ValueError
+        If ``vehicle_classes`` contains a class that is not in ``vehicle_input.CAR_TYPE_COLUMNS``.
+
+    Notes
+    -----
+    - ``n_workers <= 0`` is replaced by ``min(16, cpu_count() - 1)``. The worker count is capped because
+      process_gemeinde reads thousands of small files and too many workers hang under disk I/O contention.
+    """
     parser = cp.ConfigParser()
     config_path = pathlib.Path(config_path)
     if not config_path.is_file():
@@ -137,18 +169,11 @@ def parse_config(config_path) -> dict:
 
     n_workers = parser.getint("basic", "n_workers")
     if n_workers <= 0:
-        # Not cpu_count()-1: process_gemeinde is I/O-heavy (each Gemeinde
-        # reads hundreds to thousands of individual SimBEV pool CSVs), and
-        # very high worker counts were observed to make some tasks hang
-        # indefinitely under disk I/O contention (confirmed via a Gemeinde
-        # that took 20s standalone but never completed under 63 workers).
+        # Capped at 16: very high worker counts made tasks hang under disk I/O contention
+        # (each Gemeinde reads hundreds to thousands of small SimBEV pool files).
         n_workers = min(16, max(1, (os.cpu_count() or 2) - 1))
 
-    # Which of vehicle_input.CAR_TYPE_COLUMNS' car types to actually sample -
-    # defaults to every class (bev_heavy_duty_vehicle, the genuinely
-    # N2/N3-parameterised heavy-truck pool, isn't in CAR_TYPE_COLUMNS at all
-    # and so is never sampled regardless). Set explicitly in a config to
-    # scope a run to specific vehicle classes for testing.
+    # Defaults to every car type of vehicle_input.CAR_TYPE_COLUMNS; set it in the config to restrict a run.
     default_vehicle_classes = list(vi.CAR_TYPE_COLUMNS.values())
     vehicle_classes = [c.strip() for c in parser.get(
         "data", "vehicle_classes", fallback=", ".join(default_vehicle_classes)).split(",")]
@@ -180,35 +205,40 @@ def parse_config(config_path) -> dict:
         "charging_time_limit_duration": parser.getint("uc_params", "charging_time_limit_duration"),
         "charging_time_limit_start": parser.getint("uc_params", "charging_time_limit_start"),
         "charging_time_limit_end": parser.getint("uc_params", "charging_time_limit_end"),
-        # upper limit of charging points per work location (0/absent = no limit), see
+        # max. charging points per work location (0 = no limit), see
         # use_case_helpers.distribute_charging_events_per_vehicle(max_points_per_location)
         "work_max_charging_points": parser.getint("uc_params", "work_max_charging_points", fallback=0),
-        # upper limit of charging points per one-/two-family-house address (0/absent = legacy behaviour: soft cap of
-        # 1 per address, unlimited fallback); vehicles above the limit are placed on the Gemeinde's multi-family
-        # buildings (use_case.home(max_points_per_address), see run_de main loop)
+        # max. charging points per one-/two-family-house address (0 = soft cap of 1 per address, unlimited
+        # fallback); vehicles above the limit move to multi-family buildings
+        # (use_case.home(max_points_per_address))
         "home_detached_max_points": parser.getint("uc_params", "home_detached_max_points", fallback=0),
         "use_existing_infrastructure": parser.getboolean("data", "use_existing_infrastructure", fallback=False),
         "existing_infrastructure_xlsx": parser.get("data", "existing_infrastructure_xlsx", fallback=None),
         "existing_infrastructure_gpkg": parser.get("data", "existing_infrastructure_gpkg", fallback=None),
-        # Multi-year scenario chain (e.g. 2024 -> 2037 -> 2045): path to an
-        # earlier scenario's results/normalized_.../ directory, whose own
-        # already-placed locations get filled first (see
-        # location_registry.py) instead of/on top of BNetzA, and whose
-        # location_registry.parquet this run continues (same registry_path
-        # for every year in one chain). Leave both unset for a scenario
-        # chain's first year.
+        # Multi-year chain (e.g. 2024 -> 2037 -> 2045): results directory of the previous scenario year,
+        # whose locations are filled first (see location_registry.py), and the registry file shared by all
+        # years of a chain. Both stay unset for the first year.
         "previous_scenario_dir": parser.get("data", "previous_scenario_dir", fallback=None),
         "location_registry_path": parser.get("data", "location_registry_path", fallback=None),
-        # Distinguishes this year's prepared candidates from other scenario
-        # years' - existing_points/existing_capacity_kw seeding (BNetzA vs.
-        # a prior scenario's own output) differs per year, so they can't
-        # share one _prepared/ cache even though the underlying geographic
-        # candidates (data_dir) are identical.
+        # Names the _prepared_<scenario_name>/ candidate cache: the existing_points/existing_capacity_kw
+        # seeding differs between scenario years, so they cannot share one cache.
         "scenario_name": parser.get("data", "scenario_name", fallback="default"),
     }
 
 
 def active_layers(config: dict) -> list:
+    """Return the sorted candidate layers needed by the use cases enabled in ``config``.
+
+    Parameters
+    ----------
+    config : dict
+        Result of :func:`parse_config` (uses the ``run_<use case>`` flags).
+
+    Returns
+    -------
+    list of str
+        Layer names from ``USE_CASE_LAYERS``, without duplicates.
+    """
     layers = set()
     for uc_name, needed in USE_CASE_LAYERS.items():
         if config[f"run_{uc_name}"]:
@@ -216,57 +246,71 @@ def active_layers(config: dict) -> list:
     return sorted(layers)
 
 
+# Per-process state of a pool worker, filled by _init_worker.
 _WORKER = {}
 
 
 def _init_worker(config, demand_df, pool_index, prepared_dir, result_dir, synthetic_center,
                   megacity_ags=frozenset(), megacity_semaphore=None):
+    """Pool initializer: store the shared run data in ``_WORKER`` and set up the worker's scratch directory.
+
+    Parameters
+    ----------
+    config : dict
+        Result of :func:`parse_config`.
+    demand_df : pandas.DataFrame
+        Vehicle demand per Gemeinde, RegioStaR7 type and car type
+        (``vehicle_input.load_municipality_demand``).
+    pool_index : dict
+        Index of the cached SimBEV profile pool (``vehicle_input.prepare_pool_cache``).
+    prepared_dir : pathlib.Path
+        Directory with the prepared candidate layers.
+    result_dir : pathlib.Path
+        Results directory of the run.
+    synthetic_center : dict
+        Representative points, existing capacity and CRS of the synthetic fallback candidates
+        (built in main()).
+    megacity_ags : frozenset of str, optional
+        AGS of the Gemeinden that are throttled by ``megacity_semaphore``.
+    megacity_semaphore : multiprocessing.Semaphore, optional
+        Shared semaphore limiting the number of concurrently processed megacities.
+
+    Notes
+    -----
+    - The (n_locations x simulation_steps) availability matrices are memmap-backed in a per-process scratch
+      directory (named after the PID) to stay below the Windows commit-charge limit. Workers are recycled, so
+      old directories are simply left behind; process_gemeinde empties the directory after every Gemeinde.
+    """
     _WORKER.update(config=config, demand_df=demand_df, pool_index=pool_index,
                     prepared_dir=prepared_dir, result_dir=result_dir, synthetic_center=synthetic_center,
                     megacity_ags=megacity_ags, megacity_semaphore=megacity_semaphore)
-    # One scratch dir per worker process (own PID - workers are recycled via
-    # maxtasksperchild, so a fresh worker gets a fresh, empty dir; an old
-    # one's dir is simply abandoned on disk, harmless and tiny since
-    # process_gemeinde already clears it after every Gemeinde regardless).
-    # See use_case_helpers.set_availability_scratch_dir's own docstring for
-    # why this exists: the (n_locations x simulation_steps) availability
-    # matrices are memmap-backed here instead of plain in-memory arrays, to
-    # stay under Windows' commit-charge ceiling at DE-wide demand scale.
     scratch_dir = pathlib.Path(result_dir, "_availability_scratch", str(os.getpid()))
     uc_helpers.set_availability_scratch_dir(scratch_dir)
     _WORKER["availability_scratch_dir"] = scratch_dir
 
 
 def _synthetic_center_candidate(ags: str, use_case: str) -> gpd.GeoDataFrame:
-    """One-row candidate GeoDataFrame at a point guaranteed to lie inside this
-    Gemeinde (its representative point - see main(); called "centroid"
-    elsewhere in this file for historical reasons).
+    """Return a one-row candidate layer at a point inside the Gemeinde, as fallback for an empty real layer.
 
-    A genuine FALLBACK for every use case that can call this (including
-    hpc_highway, see below) - only reached when that use case's real
-    candidate layer came back completely empty for this Gemeinde (see each
-    call site's own "if candidates.empty:" check). Added after a 2024
-    nationwide referential-integrity check found 8.1%/6.4%/4.4%/1.3% of
-    retail/urban_fast(hpc_urban)/work/street charging events had no location
-    at all - traced to Gemeinden with zero real candidates of that kind (e.g.
-    a village with no OSM-tagged retail parking).
+    The point is the Gemeinde's representative point (stored under the key "centroids" in the worker's
+    ``synthetic_center`` dictionary, see main()). Call this only when the real candidate layer of
+    ``use_case`` is empty for this Gemeinde (e.g. a village without mapped retail parking); otherwise its
+    demand would be dropped. The ``candidate_uid`` is deterministic per (use case, Gemeinde), so it stays
+    stable across scenario years (see location_registry.py), and ``existing_points`` and
+    ``existing_capacity_kw`` are seeded from the previous scenario year if available.
 
-    hpc_highway used to bypass its real hpc_rural candidate layer
-    UNCONDITIONALLY instead, via a since-removed "hpc_highway_use_gemeinde_
-    center" config flag - confirmed 2026-09-08 to have made 100% of
-    highway_fast locations nationwide synthetic, discarding real BAST
-    candidates (and any BNetzA existing-infrastructure already matched onto
-    them) even in Gemeinden that had them. Fixed to use the same
-    empty-only-fallback pattern as every other use case here.
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key.
+    use_case : str
+        Key of ``SYNTHETIC_CENTER_EXTRA_COLUMNS`` (e.g. "work", "hpc_highway", "public_home_street").
 
-    Empty (no row) if this Gemeinde's centroid wasn't precomputed in main() -
-    same effect as an empty real candidate layer (that use case just doesn't
-    place anything there, same as always).
-
-    candidate_uid is deterministic per (use_case, Gemeinde) - not per-file-
-    position like data_de_candidates.load_layer()'s - so it stays stable
-    across scenario years the same way real candidates' ids do (see
-    location_registry.py).
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        Columns ``candidate_uid``, ``existing_points``, ``existing_capacity_kw``, ``weight``, ``geometry``.
+        Empty if no representative point is known for ``ags``.
     """
     center = _WORKER["synthetic_center"]
     extra_cols = dict(SYNTHETIC_CENTER_EXTRA_COLUMNS.get(use_case, {}))
@@ -287,9 +331,26 @@ def _synthetic_center_candidate(ags: str, use_case: str) -> gpd.GeoDataFrame:
 
 
 def _base_uc_dict(config: dict, ags: str, charging_events: pd.DataFrame, gemeinde_result_dir: pathlib.Path) -> dict:
-    # The SimBEV pool covers a much longer period than the ~1-week window the
-    # old Berlin pipeline hardcoded (simulation_steps=2000); size the
-    # availability arrays to whatever this Gemeinde's events actually span.
+    """Build the input dictionary shared by all ``use_case.py`` functions for one Gemeinde.
+
+    Parameters
+    ----------
+    config : dict
+        Result of :func:`parse_config`.
+    ags : str
+        8-digit Gemeinde key.
+    charging_events : pandas.DataFrame
+        Charging events of the Gemeinde (``vehicle_input.build_charging_events_for_gemeinde``).
+    gemeinde_result_dir : pathlib.Path
+        Output directory of this Gemeinde.
+
+    Returns
+    -------
+    dict
+        Use case input; ``random_seed`` is a numpy Generator seeded with (config seed, AGS).
+    """
+    # The SimBEV pool spans a longer period than a fixed one-week window, so the availability arrays are
+    # sized to the time span of this Gemeinde's events.
     simulation_steps = int((charging_events["event_start"] + charging_events["event_time"]).max()) + 1
 
     return {
@@ -315,16 +376,32 @@ def _base_uc_dict(config: dict, ags: str, charging_events: pd.DataFrame, gemeind
 
 
 def _run_use_case(ags: str, uc_name: str, fn, *args, **kwargs) -> dict:
-    """Run one use_case.py function, logging (not raising) on failure so one
-    broken use case doesn't lose a whole Gemeinde's other results."""
+    """Call one ``use_case.py`` function and log instead of raise on failure.
+
+    A failing use case does not lose the other results of the Gemeinde. On failure a warning is issued and a
+    ``FAILED_<uc_name>.txt`` marker with the traceback is written to the Gemeinde's result directory (checked
+    by ``_verify_year_output.py``).
+
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key (for messages and the marker path).
+    uc_name : str
+        Name of the use case (for messages and the marker file name).
+    fn : callable
+        The ``use_case.py`` function to call; ``*args`` and ``**kwargs`` are passed on to it.
+
+    Returns
+    -------
+    dict
+        Return value of ``fn``, or None if it raised an exception.
+    """
     try:
         return fn(*args, **kwargs)
     except Exception:
         tb = traceback.format_exc()
         warnings.warn(f"Gemeinde {ags}: use case '{uc_name}' failed:\n{tb}")
-        # Marker file so a failed use case cannot go unnoticed: the Gemeinde
-        # simply has no output for it, which nothing else reports.
-        # _verify_year_output.py fails the year if any FAILED_*.txt exists.
+        # Marker file: otherwise a failed use case just leaves no output, which nothing else reports.
         try:
             result_dir = _WORKER.get("result_dir")
             if result_dir is not None:
@@ -338,32 +415,39 @@ def _run_use_case(ags: str, uc_name: str, fn, *args, **kwargs) -> dict:
 
 def _write_vehicle_profiles(ags: str, charging_events: pd.DataFrame, full_profiles: pd.DataFrame,
                              gemeinde_result_dir: pathlib.Path, result_dir: pathlib.Path) -> None:
-    """Enrich full_profiles (vi.build_charging_events_for_gemeinde's vp - the
-    first instance to draw a given pool profile keeps every row, every other
-    instance drawing that same profile only keeps its own charging rows,
-    see that function's docstring) with a location_id column (only filled on
-    rows an actual charging event got placed on) and write ONE Parquet file
-    per Gemeinde (all vehicles, keyed by vehicle_id) instead of one CSV per
-    vehicle - same information, far fewer files and much smaller on disk
-    (columnar + compression) at nationwide scale.
+    """Write the vehicle profiles of one Gemeinde, with placed locations, to a Parquet file.
+
+    The file is ``vehicle_profiles/<ags>.parquet``. It gets the columns ``location_id`` and
+    ``location_use_case``, which are filled only on rows of charging events that were placed. The placement
+    is looked up in the ``output_*_charging-events.parquet`` files that are on disk in
+    ``gemeinde_result_dir``, regardless of which run wrote them. One file per Gemeinde (all vehicles, keyed
+    by ``vehicle_id``) is written instead of one file per vehicle.
+
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key (file name).
+    charging_events : pandas.DataFrame
+        Charging events with ``event_id`` and ``profile_row_index`` (row position in ``full_profiles``).
+    full_profiles : pandas.DataFrame
+        Profile rows from ``vehicle_input.build_charging_events_for_gemeinde``. The first vehicle instance
+        that draws a pool profile keeps all rows, every further instance only its charging rows.
+    gemeinde_result_dir : pathlib.Path
+        Directory with the use case output files of this Gemeinde.
+    result_dir : pathlib.Path
+        Results directory of the run (the ``vehicle_profiles`` subdirectory is created in it).
+
+    Notes
+    -----
+    - ``location_id`` is only unique within one use case's output file, so ``location_use_case`` records which
+      file it came from.
     """
     event_files = glob.glob(str(gemeinde_result_dir / "output_*_charging-events.parquet"))
     lookup_frames = []
     for f in event_files:
-        # location_id is only unique WITHIN one use case's own output file
-        # (e.g. depot and work both number their own locations from 0, and
-        # their ranges overlap) - tag which use case's file each row came
-        # from so downstream consumers (restructure_output.py) can
-        # disambiguate instead of conflating, say, depot location 70 with
-        # work location 70. A given event_id itself is unambiguous (each
-        # simulated event is placed by exactly one use_case.py function), so
-        # this tag doesn't change which rows match below - it only carries
-        # forward which file the match came from.
         stem = pathlib.Path(f).stem
         uc = stem[len("output_"):-len("_charging-events")]
-        # Plain pd.read_parquet, not gpd.read_parquet - geometry isn't needed
-        # here at all (only event_id/location_id), so there's no reason to
-        # pay for decoding it.
+        # Plain pandas: geometry is not needed here.
         df = pd.read_parquet(f, columns=["event_id", "location_id"])
         df["location_use_case"] = uc
         lookup_frames.append(df)
@@ -374,75 +458,52 @@ def _write_vehicle_profiles(ags: str, charging_events: pd.DataFrame, full_profil
 
     if lookup_frames:
         location_lookup = pd.concat(lookup_frames, ignore_index=True).drop_duplicates("event_id")
-        # Written back by direct row position (profile_row_index, captured in
-        # vehicle_input.build_charging_events_for_gemeinde before charging_events
-        # got its own reset_index) - not by re-matching on (vehicle_id,
-        # event_start, event_time). That key-based match silently missed any
-        # event whose event_time use_case_helpers.park_time_limitation()
-        # shortened for placement (config charging_time_limit, "street"
-        # events specifically): full_profiles keeps the ORIGINAL event_time,
-        # so the two no longer agreed and the row's real, successfully-placed
-        # location_id was dropped - confirmed responsible for ~18% of all
-        # "street" charging events ending up unmapped despite being placed.
+        # Write back by row position (profile_row_index), not by matching (vehicle_id, event_start,
+        # event_time): park_time_limitation() shortens event_time of "street" events in charging_events,
+        # while full_profiles keeps the original value, so a key-based match would miss them.
         enriched = charging_events[["event_id", "profile_row_index"]].merge(
             location_lookup, on="event_id", how="inner")
         full_profiles.loc[enriched["profile_row_index"], "location_id"] = enriched["location_id"].to_numpy()
-        # .astype(object) before .to_numpy(), not a bare .to_numpy() - on
-        # pandas 3.x's default Arrow-backed string dtype (location_use_case
-        # is a plain Python string assigned above, e.g. "public"),
-        # ChunkedArray.to_numpy() has been observed to raise a spurious
-        # ArrowException("Unknown error: Wrapping") on an otherwise-healthy
-        # Gemeinde (confirmed: Gemeinde 05119000's 2037 run) - same
-        # underlying Arrow-memory-pool fragmentation already worked around
-        # in restructure_output.py's process_gemeinde(). .astype(object)
-        # first forces a plain numpy object array, sidestepping the fragile
-        # Arrow compute kernel entirely.
+        # .astype(object) first: to_numpy() on an Arrow-backed string column (pandas 3.x) can raise a spurious
+        # ArrowException ("Wrapping") on healthy data.
         full_profiles.loc[enriched["profile_row_index"], "location_use_case"] = (
             enriched["location_use_case"].astype(object).to_numpy())
 
     vehicle_profile_dir = pathlib.Path(result_dir, "vehicle_profiles")
     vehicle_profile_dir.mkdir(parents=True, exist_ok=True)
-    # row_group_size bounds pyarrow's per-row-group dictionary/string buffer -
-    # writing a megacity's full_profiles (potentially tens of millions of
-    # rows) as one single row group hit pyarrow's internal "cannot store
-    # strings with size 2GB or more" limit (confirmed on München, AGS
-    # 09162000, during the first full nationwide 2024 run). 1_000_000 was
-    # NOT enough for Berlin/Duisburg during the 2037 rerun (2026-09-21,
-    # same ArrowInvalid error) - lowered further since even the biggest
-    # German city's per-row-group string buffer must fit under 2GB at this
-    # smaller size (empirically confirmed working for Berlin below).
+    # Small row groups keep pyarrow's per-row-group string buffer below its 2 GB limit for the largest
+    # cities (tens of millions of rows).
     full_profiles.to_parquet(vehicle_profile_dir / f"{ags}.parquet", engine="pyarrow", index=False,
                               row_group_size=200_000)
 
 
 def process_gemeinde(ags: str):
-    """Thin wrapper: one Gemeinde with bad/corrupted upstream data (e.g. a
-    malformed string in a SimBEV pool CSV) must not kill the whole
-    nationwide multiprocessing.Pool run - log and skip instead.
+    """Process one Gemeinde in a pool worker; never raise, and throttle megacities.
 
-    Also throttles genuinely huge Gemeinden (see MEGACITY_VEHICLE_THRESHOLD)
-    to at most MEGACITY_CONCURRENCY concurrent workers via a shared
-    Semaphore: a single Hamburg-scale Gemeinde (629k vehicles) was confirmed
-    to need ~94GB alone (full per-vehicle profile/event DataFrames, not the
-    availability matrices - those are memmap-backed separately, see
-    use_case_helpers), so even a handful of these landing on workers
-    simultaneously blows Windows' commit-charge ceiling regardless of
-    n_workers or the large-Gemeinde queue spacing above (both only reduce
-    how OFTEN that happens, not the per-Gemeinde cost itself). The
-    Semaphore caps how MANY of these specific Gemeinden run at once,
-    independent of the rest of the pool - a worker that draws one while
-    MEGACITY_CONCURRENCY are already in flight blocks until one finishes,
-    which does cost that worker's own throughput meanwhile, but only ~26
-    Gemeinden nationwide are ever affected.
+    Wraps :func:`_process_gemeinde` so that one Gemeinde with bad upstream data (e.g. a malformed string in
+    a SimBEV pool file) is logged and skipped instead of killing the whole pool run. Gemeinden in
+    ``megacity_ags`` additionally have to acquire the shared semaphore (at most ``MEGACITY_CONCURRENCY`` at
+    the same time), because each needs tens of GB of memory for its profile and event tables. The acquire
+    times out after ``MEGACITY_SEMAPHORE_TIMEOUT_S`` so that a worker that died while holding a slot cannot
+    block all remaining megacities. Afterwards the worker's memmap scratch files are deleted, which bounds
+    disk usage to one Gemeinde.
+
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key.
+
+    Returns
+    -------
+    tuple
+        ``(ags, results_summary)``; ``results_summary`` is ``{}`` if nothing was placed or the Gemeinde
+        failed.
     """
     is_megacity = ags in _WORKER.get("megacity_ags", ())
     semaphore = _WORKER.get("megacity_semaphore") if is_megacity else None
     semaphore_held = False
     if semaphore is not None:
-        # Not an unlimited blocking acquire(): a worker that dies hard (e.g. the
-        # access violations seen in earlier runs) never reaches its `finally`
-        # and keeps its slot forever, which would block every remaining
-        # megacity for good. A real megacity takes hours, never a day.
+        # No unlimited acquire(): a worker that dies hard never reaches `finally` and keeps its slot forever.
         semaphore_held = semaphore.acquire(timeout=MEGACITY_SEMAPHORE_TIMEOUT_S)
         if not semaphore_held:
             warnings.warn(f"Gemeinde {ags}: megacity slot not free after {MEGACITY_SEMAPHORE_TIMEOUT_S / 3600:.0f} h "
@@ -455,15 +516,7 @@ def process_gemeinde(ags: str):
     finally:
         if semaphore is not None and semaphore_held:
             semaphore.release()
-        # Clears this worker's memmap scratch files (see use_case_helpers.
-        # set_availability_scratch_dir) - every availability array created
-        # while processing this Gemeinde is done being used by the time it
-        # returns (or raises), including work()'s return_mask=True path,
-        # whose availability_mask is captured but never used again once
-        # unpacked (verified against every call site). Clearing per-Gemeinde
-        # rather than only at worker recycle keeps disk usage bounded to
-        # whatever one Gemeinde's own candidates need, not the whole
-        # maxtasksperchild batch's worth.
+        # All availability arrays of this Gemeinde are unused once it returns or raises.
         scratch_dir = _WORKER.get("availability_scratch_dir")
         if scratch_dir is not None and scratch_dir.is_dir():
             for f in scratch_dir.iterdir():
@@ -474,6 +527,32 @@ def process_gemeinde(ags: str):
 
 
 def _process_gemeinde(ags: str):
+    """Sample vehicles for one Gemeinde, run all enabled use cases and write vehicle profiles.
+
+    Steps: sample vehicles and build charging events, optionally limit the parking time of "street" events,
+    then run home (detached and apartment), work, hpc (urban and highway), retail, public and depot as enabled
+    in the config. A use case whose real candidate layer is empty falls back to a synthetic candidate at the
+    Gemeinde's representative point. The raw outputs are written by the use case functions into
+    ``results/.../gemeinden/<ags>/``.
+
+    Parameters
+    ----------
+    ags : str
+        8-digit Gemeinde key.
+
+    Returns
+    -------
+    tuple
+        ``(ags, results_summary)`` where ``results_summary`` maps a use case key (e.g. "home_detached",
+        "hpc_urban") to ``{"charging_points", "energy_grid_kWh", "installed_power"}``. The summary is empty
+        if the Gemeinde has no demand, vehicles or charging events.
+
+    Notes
+    -----
+    - ``energy_grid_kWh`` is grid-side energy (SimBEV ``energy_grid``, including charging losses), not the
+      battery-side energy (``chargingdemand_battery_kWh``) of the consolidated ev_event table. They differ by
+      about the charging efficiency.
+    """
     config = _WORKER["config"]
     demand_df = _WORKER["demand_df"]
     pool_index = _WORKER["pool_index"]
@@ -500,26 +579,12 @@ def _process_gemeinde(ags: str):
     gemeinde_result_dir.mkdir(parents=True, exist_ok=True)
 
     uc_dict = _base_uc_dict(config, ags, charging_events, gemeinde_result_dir)
-    # energy_grid_kWh: GRID-side energy (charging_events["energy"], SimBEV's
-    # own "energy_grid" column - see vehicle_input.py's load_and_tag_profile),
-    # i.e. what's drawn at the plug INCLUDING charging losses. This is a
-    # different physical quantity than the consolidated ev_event table's
-    # chargingdemand_battery_kWh (BATTERY-side, from energy_battery - see
-    # restructure_output.py's _derive_target_event_columns) - the two are
-    # expected to differ by roughly the charging efficiency (~1/0.9 nationwide
-    # in 2024), not a bug. Named explicitly to avoid the two being silently
-    # compared as if the same quantity (confirmed: summarize_by_rs7.py's
-    # workbook energy figures, sourced from here, came out ~11% above the
-    # tables' battery-side totals with no indication anywhere that they were
-    # different things).
     results_summary = {}
     charging_events_public_after_multi_use = None
 
-    # existing_points/existing_capacity_kw get written into the prepared
-    # candidate parquet by either BNetzA matching (retail/public/hpc only)
-    # or a prior scenario year's own output (all 8 use cases - see
-    # location_registry.py) - either way, pass the column names through so
-    # distribute_charging_events*() seeds/prioritizes from them.
+    # existing_points/existing_capacity_kw are written into the prepared candidate files by BNetzA matching
+    # (retail/public/hpc) or by a previous scenario year (all use cases, see location_registry.py); pass the
+    # column names on so that distribute_charging_events*() seeds from them.
     existing_cols = {}
     if config["use_existing_infrastructure"] or config["previous_scenario_dir"]:
         existing_cols = {"existing_points_column": "existing_points", "existing_capacity_column": "existing_capacity_kw"}
@@ -529,14 +594,10 @@ def _process_gemeinde(ags: str):
         for mode, layer in [("apartment", "home_apartment"), ("detached", "home_detached")]:
             candidates = dc.load_candidates(prepared_dir, layer, ags)
             if candidates.empty:
-                # Genuine fallback (see _synthetic_center_candidate) - a
-                # Gemeinde with no real home_apartment/home_detached
-                # candidates at all would otherwise silently drop 100% of
-                # its own home charging demand.
                 candidates = _synthetic_center_candidate(ags, layer)
             home_candidates[mode] = candidates
-        # Detached-house overflow: with a point limit per address, detached runs FIRST and hands the vehicles that
-        # fit nowhere to the apartment run (only possible if the Gemeinde has apartment candidates at all)
+        # With a point limit per address, detached runs first and hands the vehicles that fit nowhere to the
+        # apartment run (only possible if the Gemeinde has apartment candidates).
         detached_limit = (config["home_detached_max_points"] or None) if not home_candidates["apartment"].empty else None
         home_order = ["detached", "apartment"] if detached_limit else ["apartment", "detached"]
         for mode in home_order:
@@ -604,13 +665,8 @@ def _process_gemeinde(ags: str):
     if config["run_public"]:
         poi = dc.load_candidates(prepared_dir, "public_poi", ags)
         home_street = dc.load_candidates(prepared_dir, "home_apartment", ags)
-        # public() places two INDEPENDENT event populations (not_home_street
-        # onto poi, home_street onto home_street) - each needs its own
-        # fallback check. A Gemeinde with real poi but zero home_apartment
-        # buildings (or vice versa) previously fell through this as "not
-        # empty overall" and silently left the empty side's entire demand
-        # unplaced (confirmed: public/street had the largest residual
-        # placement gap of any use case, ~1.36% nationally).
+        # public() places two independent event populations (poi and home street), so each side needs its own
+        # fallback; otherwise a Gemeinde with only one of them leaves the other's demand unplaced.
         if poi.empty:
             poi = _synthetic_center_candidate(ags, "public")
         if home_street.empty:
@@ -647,6 +703,20 @@ def _process_gemeinde(ags: str):
 
 
 def main():
+    """Run the DE-wide allocation: parse arguments, prepare inputs, process all Gemeinden in a pool.
+
+    Steps: read the config; make sure the VG250 boundaries exist; load the vehicle demand and the SimBEV
+    pool (converted once into a Parquet cache); convert the BNetzA register if enabled; prepare the
+    candidate layers; build the synthetic fallback candidates (representative points, plus the capacity of
+    synthetic candidates from the previous scenario year); choose the processing order; run
+    :func:`process_gemeinde` for every AGS in a ``multiprocessing.Pool``; write ``result_summary_DE.csv``.
+
+    Notes
+    -----
+    - The nationwide merge of per-Gemeinde outputs is not done here; ``restructure_output.py`` reads the
+      ``gemeinden/`` directory, so do not delete it before that step.
+    - Without ``--result_dir`` a new ``results/_DE_<timestamp>`` directory with ``metadata.json`` is created.
+    """
     parser = argparse.ArgumentParser(description="DE-wide charging infrastructure allocation")
     parser.add_argument("--config_file", default="config_DE.cfg")
     parser.add_argument("--limit", type=int, default=None, help="only process the first N Gemeinden (testing)")
@@ -683,10 +753,8 @@ def main():
             f"--- {len(megacity_ags)} Gemeinden exceed {MEGACITY_VEHICLE_THRESHOLD:,} vehicles - "
             f"throttled to at most {MEGACITY_CONCURRENCY} concurrent ---")
     pool_index = vi.build_pool_index(config["simbev_pool_dir"])
-    # One-time nationwide preprocessing (rename/coerce/pos_in_profile baked
-    # into a Parquet cache per pool file) instead of every one of the
-    # 10,747 Gemeinden redoing that same work from raw CSV each time it
-    # happens to draw an already-seen profile - see prepare_pool_cache().
+    # One-time preprocessing of the whole pool into a Parquet cache, so that no Gemeinde has to re-parse the
+    # raw CSV of a profile that another Gemeinde already drew.
     pool_index = vi.prepare_pool_cache(config["simbev_pool_dir"], pool_index, n_workers=config["n_workers"])
 
     existing_infrastructure_path = None
@@ -700,23 +768,12 @@ def main():
                            existing_infrastructure_path=existing_infrastructure_path,
                            previous_scenario_dir=config["previous_scenario_dir"])
 
-    # Precompute once here (not per-worker) rather than making every worker
-    # re-derive it from data_de_candidates.py internals - centroids and any
-    # prior-scenario capacity for these synthetic per-Gemeinde candidates are
-    # both small (~10,747 Gemeinden x up to 7 use cases), so cheap to build
-    # upfront and hand to every worker via _init_worker. Centroids are always
-    # computed - every use case can fall back to one now, not just
-    # hpc_highway (see SYNTHETIC_CENTER_USE_CASES / _synthetic_center_candidate).
+    # Data for the synthetic fallback candidates, built once here and handed to every worker via _init_worker.
     synthetic_center = {
-        # representative_point(), not centroid(): for concave/ring-shaped or
-        # multi-part Gemeinden the centroid can lie outside the Gemeinde's own
-        # polygon (in a neighbour). The synthetic candidate carried forward to
-        # the next scenario year is then spatially joined to the NEIGHBOUR
-        # (data_de_candidates.assign_ags), while its own Gemeinde falls back to
-        # a second synthetic candidate with the same candidate_uid - seeded
-        # twice, in two Gemeinden. 270 (2037) / 286 (2045) of ~26-29k synthetic
-        # centres were affected. representative_point() is guaranteed to lie
-        # inside the polygon. (Dict key stays "centroids" for the workers.)
+        # representative_point(), not centroid(): the centroid of a concave or multi-part Gemeinde can lie
+        # in a neighbouring Gemeinde. A synthetic candidate carried forward to the next scenario year would
+        # then be assigned to the neighbour (data_de_candidates.assign_ags) and be seeded twice. The dict
+        # key stays "centroids".
         "centroids": dict(zip(municipalities["AGS"], municipalities.geometry.representative_point())),
         "existing": {},
         "crs": municipalities.crs,
@@ -739,10 +796,7 @@ def main():
     if args.result_dir:
         result_dir = pathlib.Path(args.result_dir)
         result_dir.mkdir(parents=True, exist_ok=True)
-        # Deliberately does NOT overwrite metadata.json here - that file
-        # documents the ORIGINAL full run's config, and an isolated
-        # single-use-case re-run's own config (e.g. only public=true) would
-        # be misleading written over it.
+        # metadata.json is deliberately not overwritten: it documents the config of the original full run.
     else:
         timestamp = datetime.now().strftime("%y-%m-%d_%H%M%S")
         result_dir = pathlib.Path("results", f"_DE_{timestamp}")
@@ -756,63 +810,20 @@ def main():
     elif args.limit:
         ags_list = ags_list[: args.limit]
     else:
-        # Longest-processing-time-first, SPREAD OUT rather than bunched:
-        # pool.imap_unordered below dispatches in list order (chunksize 1),
-        # and AGS's alphabetical order has no relation to a Gemeinde's actual
-        # size - a handful of megacities can end up scattered late in that
-        # order, so most workers finish their (small) share and sit idle
-        # while just 1-4 workers grind through the last big cities alone,
-        # adding 30-90+ min of near-idle tail to the whole run (confirmed:
-        # Berlin/Munich-scale Gemeinden).
-        #
-        # A first fix (largest-first, no spreading) traded that for something
-        # worse: with a queue front-loaded by pure descending demand, ALL
-        # n_workers workers grab a megacity SIMULTANEOUSLY at the very start
-        # - confirmed to overwhelm available memory even after the per-array
-        # uint8 fix (this time as a pandas CSV-parser "C error: out of
-        # memory" from tens of thousands of SimBEV pool files being read at
-        # once across several concurrent megacities - each one alone samples
-        # as many individual pool CSVs as it has vehicles, tens of thousands
-        # for a city like Berlin).
-        #
-        # Fix: schedule the largest Gemeinden early (so they're not an
-        # idle-tail liability) but SPACED OUT through the whole queue - at
-        # most one still lands in any window of n_workers consecutive
-        # dispatches, so at most a handful are ever in flight together,
-        # while smaller Gemeinden keep every other worker busy in between.
-        # Order has no effect on correctness/ids (restructure_output.py
-        # re-sorts by AGS on its own regardless). demand_per_ags computed
-        # once, above, alongside megacity_ags.
+        # Processing order. pool.imap_unordered dispatches in list order, so the order controls the load:
+        # - Large Gemeinden should start early, otherwise a few workers process the last big cities alone
+        #   while the others idle.
+        # - They must be spaced out: if all workers grab a megacity at the same time, memory runs out (each
+        #   samples as many pool files as it has vehicles).
+        # The order does not affect results or ids (restructure_output.py re-sorts by AGS).
         by_demand_desc = sorted(ags_list, key=lambda a: demand_per_ags.get(a, 0), reverse=True)
-        # Fixed, NOT scaled by n_workers (a previous version of this used
-        # n_workers*6, which for n_workers=8 evaluated to 48 - clamped right
-        # back down to the same 50 floor this was meant to raise, so it
-        # silently had zero effect). What actually determines how many
-        # Gemeinden need spacing is the NATIONWIDE DEMAND DISTRIBUTION, not
-        # the worker count - confirmed via 2037's own numbers: Berlin alone
-        # is ~951k vehicles, and 676 Gemeinden exceed 10k (vs a 2024-tuned
-        # top-50 cutoff). 1000 covers deep into that long tail so the
-        # "rest" random shuffle isn't left to cluster several still-
-        # substantial (10-50k vehicle) cities together purely by chance
-        # (confirmed cause of a 2037 run stalling for hours: several
-        # such cities landed on workers simultaneously despite the old
-        # top-50-only spacing).
+        # Fixed number of "large" Gemeinden to space out, not scaled by n_workers: it depends on the
+        # nationwide demand distribution (hundreds of Gemeinden above 10k vehicles in later scenario years).
         large_count = 1000
         large, rest = by_demand_desc[:large_count], by_demand_desc[large_count:]
-        # rest must NOT stay demand-sorted: it's used as filler between the
-        # spaced-out large cities below, and a still-descending rest means
-        # the filler positions immediately surrounding each inserted large
-        # city are themselves the next-largest Gemeinden (rank ~51-200),
-        # reproducing the exact same concurrent-megacity clustering one tier
-        # down - confirmed via a second OOM crash on AGS 08421000 (48,308
-        # vehicles, rank ~60, not one of the intentionally-spaced large
-        # ones). Sorting rest back to natural AGS order is NOT enough
-        # either: AGS is assigned by administrative region, so e.g. the
-        # entire Ruhrgebiet ends up as a run of adjacent, similarly
-        # mid-to-large Gemeinden - confirmed via a verification script
-        # finding a 16-worker window with 8 top-200-demand Gemeinden and
-        # ~448k combined vehicles just from natural AGS order. A seeded
-        # random shuffle decorrelates position from both size and geography.
+        # The filler between the spaced-out large cities must be shuffled. Demand order puts the next-largest
+        # cities next to each large one, and natural AGS order puts whole regions (e.g. Ruhrgebiet) of similar
+        # size next to each other; both bring several big cities onto workers at the same time.
         rest = list(rest)
         np.random.default_rng(config["random_seed"]).shuffle(rest)
         ags_list = list(rest)
@@ -823,28 +834,11 @@ def main():
 
     t0 = time.time()
     all_results = {}
-    # maxtasksperchild: retire and respawn a worker after this many Gemeinden
-    # instead of letting it live for the whole run. Each Gemeinde allocates
-    # differently-sized numpy arrays (availability matrices scale with that
-    # Gemeinde's own candidate count and event span), and a worker that's
-    # processed thousands of them back-to-back can fragment its own address
-    # space badly enough that a later, genuinely large allocation (a big
-    # city's home_apartment/home_detached candidates) fails even though the
-    # system overall has plenty of free RAM - confirmed via a 12.2GB
-    # allocation failing on a 256GB machine. A fresh process has a clean,
-    # unfragmented heap. Lowered from 100 to 50 for the 2037/2045 scenario
-    # years - their nationwide vehicle demand is ~7x 2024's, so individual
-    # Gemeinden that aren't among the explicitly-spaced-out largest ones
-    # (see large_count below) are now big enough to fragment a worker's heap
-    # well before it reaches 100 tasks (confirmed: MemoryError on a 2.27 MiB
-    # allocation, i.e. fragmentation, not genuine system-wide exhaustion).
-    # Not lower than 50: Windows' spawn-based multiprocessing (no fork/
-    # copy-on-write) re-transfers and re-unpickles the full initargs payload
-    # into a fresh interpreter on every recycle, so recycling more often than
-    # this trades RAM safety for real, non-trivial wall-clock overhead.
-    # Shared across all workers (see process_gemeinde/MEGACITY_VEHICLE_
-    # THRESHOLD/MEGACITY_CONCURRENCY) - a plain mp.Semaphore is inherited
-    # correctly by Pool's worker processes via initargs.
+    # maxtasksperchild: recycle a worker after this many Gemeinden. Allocating arrays of very different
+    # sizes fragments the address space of a long-lived worker until a large allocation fails despite free
+    # RAM; a new process has a clean heap. Not lower than 50: with spawn-based multiprocessing (Windows) the
+    # full initargs payload is re-sent and unpickled on every recycle.
+    # The semaphore is shared by all workers via initargs (see process_gemeinde).
     megacity_semaphore = mp.Semaphore(MEGACITY_CONCURRENCY)
     with mp.Pool(config["n_workers"], initializer=_init_worker, maxtasksperchild=50,
                  initargs=(config, demand_df, pool_index, prepared_dir, result_dir, synthetic_center,
@@ -854,23 +848,8 @@ def main():
             elapsed = time.time() - t0
             utility.safe_print(f"--- {i}/{len(ags_list)} Gemeinden done ({ags}, {elapsed:.0f}s) ---")
 
-    # Each worker's own scratch dir is already emptied after every Gemeinde
-    # (see process_gemeinde) - this just removes the now-empty per-PID
-    # subdirectories themselves, tidiness only (also happens implicitly if
-    # result_dir gets deleted wholesale after consolidation, as the chain
-    # scripts do).
-    #
-    # Skipped when --result_dir was explicitly given: that flag means this
-    # invocation is targeting a result_dir it doesn't own alone (an isolated
-    # single-Gemeinde/single-use-case re-run merging into an already-in-
-    # progress or already-completed run's own output - see --result_dir's
-    # own help text). Confirmed the hard way (2026-09-21): pointing an
-    # isolated Hamburg-only re-run at the main run's own still-active
-    # result_dir, this rmtree fired at ITS OWN completion and deleted the
-    # MAIN run's still-in-use per-PID scratch subdirectories out from under
-    # it - every one of its 8 workers then failed every use case needing
-    # _new_availability_array() (all but home_detached) for the next ~55
-    # Gemeinden, until the missing directories were manually recreated.
+    # Remove the (already emptied) per-PID scratch directories. Skipped with --result_dir: that directory may
+    # belong to a run that is still active, which needs its own scratch subdirectories.
     if not args.result_dir:
         shutil.rmtree(pathlib.Path(result_dir, "_availability_scratch"), ignore_errors=True)
 
@@ -881,15 +860,8 @@ def main():
     result_summary = pd.DataFrame(rows)
     result_summary.to_csv(result_dir / "result_summary_DE.csv", index=False)
 
-    # merge_results()/results/merged/ (one nationwide GPKG per use case) is
-    # superseded by restructure_output.py's leaner, crash-resumable Parquet
-    # consolidation (see that module's docstring) - not called here anymore,
-    # since it duplicated the whole nationwide dataset in memory in one shot
-    # and nothing downstream reads results/merged/. gemeinden/ is therefore
-    # also NOT deleted here: restructure_output.py still needs to read each
-    # Gemeinde's raw output_*_charging-{locations,events}.parquet files
-    # directly. Delete gemeinden/ yourself once restructure_output.py has
-    # consolidated this result_dir, if you want to reclaim the disk space.
+    # gemeinden/ is intentionally kept: restructure_output.py reads the raw per-Gemeinde output from it.
+    # Delete it yourself after the consolidation to free disk space.
 
 
 if __name__ == "__main__":

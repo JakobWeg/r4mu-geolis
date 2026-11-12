@@ -1,15 +1,14 @@
-"""Self-contained HTML "dataset structure" report for one consolidated
-scenario output directory - styled after the reGon M1_N1 team's
-V1.1_data_structure.html reference report, adapted to this pipeline's own
-five/six-table schema (ev_pool, ev_mapping_ev_municipality, ev_event,
-ev_mapping_event_location, ev_charging_location, evaluation_report.xlsx).
+"""Build a self-contained HTML "dataset structure" report for one consolidated scenario output directory.
 
-Design goal carried over from build_data_quality_report.py: never load a
-whole big file into memory just to describe it. Schema/row-count/size facts
-come from the Parquet footer alone; the two genuinely large tables
-(ev_event, ev_mapping_event_location - hundreds of millions of rows) are
-only ever touched column-by-column via pyarrow, and aggregated with
-pyarrow.compute before anything is converted to pandas.
+The report describes the tables written by restructure_output.py (ev_pool, ev_mapping_ev_municipality,
+ev_event, ev_mapping_event_location, ev_charging_location, ev_count_municipality) and the derived
+evaluation_report.xlsx: schema, row counts and sizes, a join diagram, charging locations per use case,
+events per location, the sampled fleet per RegioStaR7 type, vehicles per Bundesland, the weekly
+connected-power curve and a few integrity checks (reused from build_data_quality_report.py).
+
+Pipeline position: final documentation step after consolidation. Main entry points are write_report()
+and main(). No large file is loaded as a whole: schema, row counts and sizes come from the parquet
+footers, and the very large tables (ev_mapping_event_location) are aggregated batch-wise with pyarrow.
 
 Usage:
     python build_dataset_report.py --normalized_dir results/normalized_DE_2024 \
@@ -37,8 +36,8 @@ BUNDESLAND_BY_PREFIX = {
     "13": "Mecklenburg-Vorpommern", "14": "Sachsen", "15": "Sachsen-Anhalt", "16": "Thüringen",
 }
 
-# One swatch per use case, drawn from the reference report's --s1..--s8 series
-# so a use case keeps the same colour across every chart in this report.
+# One CSS colour variable (--s1..--s8, defined in CSS below) per use case, so that a use case keeps the
+# same colour in every chart.
 USE_CASE_COLORS = {
     "home_apartment": "var(--s1)", "home_detached": "var(--s2)", "work": "var(--s3)",
     "retail": "var(--s4)", "street": "var(--s5)", "urban_fast": "var(--s6)",
@@ -56,6 +55,7 @@ FILE_DESCRIPTIONS = {
 
 
 def _fmt_bytes(n: int) -> str:
+    """Format a byte count with a binary unit (B, KB, MB, GB, TB, PB), e.g. "1.5 GB"."""
     for unit in ["B", "KB", "MB", "GB", "TB"]:
         if n < 1024:
             return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
@@ -64,6 +64,13 @@ def _fmt_bytes(n: int) -> str:
 
 
 def _parquet_facts(path: pathlib.Path) -> dict:
+    """Read name, row count, row-group count, file size and column schema of a parquet file from its footer.
+
+    Returns
+    -------
+    dict
+        Keys name (file stem), rows, row_groups, size_bytes and columns (list of ``(name, type)`` strings).
+    """
     pf = pq.ParquetFile(path)
     schema = pf.schema_arrow
     return {
@@ -76,6 +83,19 @@ def _parquet_facts(path: pathlib.Path) -> dict:
 
 
 def build_file_facts(normalized_dir: pathlib.Path) -> list:
+    """Collect schema facts for every output table (parquet) and the evaluation workbook, if present.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the normalized parquet tables and optionally evaluation_report.xlsx.
+
+    Returns
+    -------
+    list of dict
+        One dict per existing file, as returned by _parquet_facts() plus a ``description``. For the
+        workbook, rows and row_groups are None and the "columns" are its sheet names.
+    """
     facts = []
     for name in ["ev_pool", "ev_mapping_ev_municipality", "ev_event",
                  "ev_mapping_event_location", "ev_charging_location", "ev_count_municipality"]:
@@ -98,6 +118,15 @@ def build_file_facts(normalized_dir: pathlib.Path) -> list:
 
 
 def build_location_summary(normalized_dir: pathlib.Path) -> pd.DataFrame:
+    """Summarise ev_charging_location per use case.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per use_case, sorted by number of locations (descending), with columns use_case,
+        locations, charging_points (sum), avg_points_per_location and median_capacity_kw (median of
+        average_charging_capacity, kW).
+    """
     loc = pd.read_parquet(normalized_dir / "ev_charging_location.parquet",
                            columns=["use_case", "charging_points", "average_charging_capacity"])
     summary = loc.groupby("use_case").agg(
@@ -110,15 +139,24 @@ def build_location_summary(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def build_event_location_stats(normalized_dir: pathlib.Path) -> dict:
-    """Streams location_id/use_case from the big mapping table via pyarrow
-    compute only - never materialises the 400M+ row (5+ billion at 2037/
-    2045 scale) table as pandas, or even as a single pyarrow Table: reading
-    it whole (as an earlier version of this function did with a single
-    pq.read_table call) still holds the full row count in memory before
-    pc.value_counts() ever runs. iter_batches + a running per-use_case/
-    per-location Series (each bounded by distinct count - 8 use cases,
-    tens of millions of locations - not by the mapping table's own row
-    count) keeps peak memory to one ~20M-row batch at a time instead.
+    """Compute placement statistics from ev_mapping_event_location (events per use case and per location).
+
+    The table is streamed in batches of 20 million rows (iter_batches) and reduced with
+    pyarrow.compute.value_counts into running per-use_case and per-location count Series. Memory is
+    therefore bounded by the number of distinct use cases and locations, not by the row count of the
+    mapping table (billions of rows at 2037/2045 scale).
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with ev_mapping_event_location.parquet.
+
+    Returns
+    -------
+    dict
+        total_mappings (row count), distinct_locations, uc_counts (Series of events per use case,
+        descending), band_counts (Series of number of locations per events-per-location band, indexed by
+        the band labels "1" ... "5000+"), and min_per_location, max_per_location, mean_per_location.
     """
     parquet_file = pq.ParquetFile(normalized_dir / "ev_mapping_event_location.parquet")
     total_mappings = parquet_file.metadata.num_rows
@@ -154,6 +192,18 @@ def build_event_location_stats(normalized_dir: pathlib.Path) -> dict:
 
 
 def build_fleet_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
+    """Summarise the simulated fleet per RegioStaR7 type and vehicle type.
+
+    Joins the number of drawn instances per ev_id (ev_mapping_ev_municipality) onto the profile-level
+    ev_pool.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per (rs7_id, type), sorted by instances_drawn descending, with columns rs7_id (label
+        such as "SR_Metro"; the numeric id as string if unknown), type, pool_profiles (distinct pool
+        profiles) and instances_drawn (sampled vehicle instances).
+    """
     pool = pd.read_parquet(normalized_dir / "ev_pool.parquet", columns=["ev_id", "rs7_id", "type"])
     muni = pd.read_parquet(normalized_dir / "ev_mapping_ev_municipality.parquet", columns=["ev_id"])
     draws = muni["ev_id"].value_counts().rename("instances")
@@ -167,6 +217,13 @@ def build_fleet_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def build_geo_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
+    """Count vehicle instances per Bundesland, derived from the first two digits of the 8-digit AGS.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns Bundesland ("unbekannt" for unknown prefixes) and vehicle_instances, sorted descending.
+    """
     muni = pd.read_parquet(normalized_dir / "ev_mapping_ev_municipality.parquet", columns=["ags"])
     prefix = muni["ags"].astype(str).str.zfill(8).str[:2]
     bundesland = prefix.map(BUNDESLAND_BY_PREFIX).fillna("unbekannt")
@@ -176,14 +233,24 @@ def build_geo_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def build_weekly_load(normalized_dir: pathlib.Path) -> pd.DataFrame:
+    """Read the weekly connected-power curve sheet from evaluation_report.xlsx.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory that may contain evaluation_report.xlsx (written by build_evaluation_report.py).
+
+    Returns
+    -------
+    pandas.DataFrame
+        The sheet "Angeschlossene_Leistung_kW" (timestep, one kW column per use case,
+        timestamp_in_week), or an empty DataFrame if the workbook does not exist.
+    """
     xlsx_path = normalized_dir / "evaluation_report.xlsx"
     if not xlsx_path.is_file():
         return pd.DataFrame()
     wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
-    # Sheet renamed to "Angeschlossene_Leistung_kW" (see build_evaluation_
-    # report.py - "Auslastung" overstated what this curve shows, connected
-    # nominal capacity, not actual load) - fall back to the old name for
-    # workbooks generated before the rename.
+    # Fall back to the former sheet name for workbooks written before the sheet was renamed.
     ws = wb["Angeschlossene_Leistung_kW"] if "Angeschlossene_Leistung_kW" in wb.sheetnames else wb["Auslastung_kW"]
     rows = list(ws.iter_rows(values_only=True))
     wb.close()
@@ -193,6 +260,24 @@ def build_weekly_load(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
 
 def _svg_bar_chart(labels, values, width=860, height=220, color="var(--accent)") -> str:
+    """Render a simple bar chart as inline SVG (bar height proportional to value, tooltip per bar).
+
+    Parameters
+    ----------
+    labels : sequence of str
+        Category labels drawn below the bars.
+    values : sequence of float
+        Bar values; returns a "no data" placeholder if empty or all zero.
+    width, height : int
+        SVG viewBox size in pixels.
+    color : str
+        CSS colour (or variable) of the bars.
+
+    Returns
+    -------
+    str
+        HTML/SVG fragment.
+    """
     if not len(values) or max(values) == 0:
         return "<div class='prose'>keine Daten</div>"
     pad_left, pad_bottom, pad_top = 40, 26, 10
@@ -215,6 +300,23 @@ def _svg_bar_chart(labels, values, width=860, height=220, color="var(--accent)")
 
 
 def _svg_line_chart(df: pd.DataFrame, use_cases: list, width=900, height=280) -> str:
+    """Render one line per use case over a week as inline SVG, with day ticks and a colour legend.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Weekly curve with one column per use case (rows are equally spaced time steps).
+    use_cases : list of str
+        Columns of ``df`` to draw; colours come from USE_CASE_COLORS. All must exist in ``df``
+        because the common y-axis maximum is taken over them.
+    width, height : int
+        SVG viewBox size in pixels.
+
+    Returns
+    -------
+    str
+        HTML/SVG fragment followed by the legend, or a "no data" placeholder if ``df`` is empty.
+    """
     if df.empty:
         return "<div class='prose'>keine Daten</div>"
     pad_left, pad_bottom, pad_top, pad_right = 46, 24, 12, 10
@@ -244,8 +346,22 @@ def _svg_line_chart(df: pd.DataFrame, use_cases: list, width=900, height=280) ->
 
 
 def build_checks(normalized_dir: pathlib.Path) -> list:
-    """Reuses build_data_quality_report's own gap/zero-power computations so
-    this report and data_quality_report.html never disagree with each other.
+    """Derive the integrity-check entries of the report from build_data_quality_report.
+
+    Reuses the placement-gap and zero-power computations of build_data_quality_report so that this report
+    and data_quality_report.html cannot disagree. A failing check is reported as an "info" entry with the
+    error message instead of aborting the report.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the normalized parquet tables.
+
+    Returns
+    -------
+    list of tuple
+        ``(level, title, detail_html)`` with level in {"ok", "warn", "info"}. The placement check is "ok"
+        if less than 0.5 % of the expected placements are missing, otherwise "warn".
     """
     import build_data_quality_report as bdq
     checks = []
@@ -372,6 +488,15 @@ footer{margin-top:48px; padding-top:18px; border-top:1px solid var(--rule); colo
 
 
 def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
+    """Collect all facts and tables and write the dataset-structure report as one HTML file.
+
+    Parameters
+    ----------
+    normalized_dir : pathlib.Path
+        Directory with the normalized parquet tables (and optionally evaluation_report.xlsx).
+    out_path : pathlib.Path
+        Target HTML file.
+    """
     normalized_dir = pathlib.Path(normalized_dir)
     files = build_file_facts(normalized_dir)
     loc_summary = build_location_summary(normalized_dir)
@@ -585,6 +710,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
 
 
 def main():
+    """Parse the command line and write the dataset report."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--normalized_dir", required=True)
     parser.add_argument("--out_path", default=None,

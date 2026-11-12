@@ -1,3 +1,15 @@
+"""Placement algorithms that assign charging events to charging locations.
+
+Used by use_case.py (home, work, retail, public, hpc, depot) once the candidate locations and the
+charging events of one Gemeinde are prepared. The distribute_charging_events* functions decide which
+candidate location serves each event (or each vehicle), open charging points where demand requires
+them and derive the installed power per location. postprocess_public_demands() afterwards moves
+home_street events onto nearby street locations; park_time_limitation() is applied by run_de.py to
+street events before placement. Time is counted in steps of 15 minutes (96 per day) throughout.
+
+Main entry points: distribute_charging_events, distribute_charging_events_per_vehicle,
+distribute_charging_events_household_capped, postprocess_public_demands.
+"""
 import os
 import pathlib
 import tempfile
@@ -9,18 +21,21 @@ import geopandas as gpd
 import numpy as np
 import math
 
-# Set once per worker process by run_de.py's _init_worker - the (n_locations
-# x simulation_steps) occupancy matrix is the dominant memory cost for large
-# candidate pools, and nationwide runs at DE-wide demand scale were hitting
-# Windows' COMMIT CHARGE ceiling (RAM + pagefile) even with plenty of actual
-# free physical RAM, because that memory was allocated as regular (pagefile-
-# backed) arrays. None (the default, used by the old single-region Berlin/
-# Stralsund/office configs and standalone/test usage) keeps the old
-# in-memory behaviour unchanged.
+# Directory for memmap-backed availability matrices, set once per worker process by run_de.py (see
+# set_availability_scratch_dir). The (n_locations x simulation_steps) occupancy matrix dominates memory for
+# large candidate pools; as a memmap it does not count against the Windows commit charge. None (default) keeps
+# the matrices in ordinary memory.
 _AVAILABILITY_SCRATCH_DIR = None
 
 
 def set_availability_scratch_dir(path):
+    """Set the directory used for memmap-backed availability matrices (None = in-memory arrays).
+
+    Parameters
+    ----------
+    path : str or None
+        Scratch directory; created if missing. The caller is responsible for emptying it.
+    """
     global _AVAILABILITY_SCRATCH_DIR
     _AVAILABILITY_SCRATCH_DIR = path
     if path is not None:
@@ -28,18 +43,26 @@ def set_availability_scratch_dir(path):
 
 
 def _new_availability_array(n_locations, simulation_steps, dtype):
-    """Allocates the availability matrix as a memmap backed by a scratch
-    file when a scratch dir is configured, instead of a plain in-memory
-    array. Windows page-caches a memmap's hot pages in real RAM exactly like
-    anonymous memory as long as physical RAM is plentiful (true here - RAM
-    was never the scarce resource, only the commit-charge accounting was) -
-    so this sidesteps the actual ceiling being hit without materially
-    changing performance. The caller does not need to track or clean up the
-    backing file itself - run_de.py's process_gemeinde wrapper clears the
-    whole scratch dir after each Gemeinde finishes (confirmed: no caller
-    anywhere keeps an availability array alive past its own Gemeinde's
-    processing, including work()'s return_mask=True path, whose
-    availability_mask is captured but never used again once unpacked).
+    """Allocate a zero-filled availability matrix, memmap-backed if a scratch dir is configured.
+
+    Windows keeps the hot pages of a memmap in physical RAM like ordinary memory, so performance is
+    barely affected, but the allocation no longer counts against the commit charge. The backing file is
+    not tracked here: run_de.py clears the whole scratch dir after each Gemeinde, and no availability
+    array outlives its Gemeinde.
+
+    Parameters
+    ----------
+    n_locations : int
+        Number of rows (candidate locations).
+    simulation_steps : int
+        Number of columns (time steps of 15 min).
+    dtype : numpy dtype
+        Counter dtype of the matrix.
+
+    Returns
+    -------
+    numpy.ndarray or numpy.memmap
+        Matrix of shape (n_locations, simulation_steps), initialised to 0.
     """
     if _AVAILABILITY_SCRATCH_DIR is None:
         return np.zeros((n_locations, simulation_steps), dtype=dtype)
@@ -51,28 +74,46 @@ def _new_availability_array(n_locations, simulation_steps, dtype):
 
 
 def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_charging_events: gpd.GeoDataFrame):
+    """Move home_street events onto nearby street locations and resize all locations.
 
+    Every event with mode "home_street" is reassigned to the nearest street location within 1000 m
+    (CRS in metres) that still has a free charging point for the event's whole time window. A reassigned
+    event gets the new location_id, mode "street" and the geometry of that location. Afterwards
+    charging_points of every location is set to its maximum simultaneous occupancy, and
+    average_charging_capacity is recomputed as installed power / charging points.
 
-    max_distance = 1000 # Meter
+    Parameters
+    ----------
+    charging_locations : geopandas.GeoDataFrame
+        Locations with columns location_id, mode, charging_points and geometry (points); optionally
+        seed_installed_kw (kW installed before this year, see use_case.public()).
+    located_charging_events : geopandas.GeoDataFrame
+        Events with columns location_id, mode, geometry, event_start and event_time (time steps of
+        15 min) and station_charging_capacity (kW). Modified in place: location_id, mode and geometry
+        of reassigned events.
 
-    # Filter street locations und home_street Events
+    Returns
+    -------
+    tuple of (geopandas.GeoDataFrame, geopandas.GeoDataFrame)
+        The locations (RangeIndex, updated charging_points and average_charging_capacity in kW per
+        point) and the events.
+    """
+    max_distance = 1000  # metres
+
+    # Street locations and home_street events.
     street_locations = charging_locations[charging_locations["mode"] == "street"].copy().reset_index(drop=True)
     home_events = located_charging_events[located_charging_events["mode"] == "home_street"]
 
-    # Maximaler Zeitschritt (für Maskenlänge)
+    # Highest time step, determines the length of the occupancy arrays.
     max_step = max(located_charging_events["event_start"].max(), (located_charging_events["event_start"]+located_charging_events["event_time"]).max())
 
-    # Belegungs-Maske: location_id -> np.array (Zeitschritte). int16 statt
-    # Default-int: bei vollem Jahr (max_step ~35000) und vielen Standorten ist
-    # das sonst der größte Speicherposten; Belegungszahlen je Zeitschritt
-    # bleiben immer klein.
+    # Occupancy per location (location_id -> simultaneous events per time step). int16 keeps memory small:
+    # counts per step are always small, but a full year has ~35,000 steps.
     location_ids_all = charging_locations["location_id"].to_numpy()
     occupancy_mask = {loc_id: np.zeros(max_step + 1, dtype=np.int16) for loc_id in location_ids_all}
 
-    # Belegungs-Maske vektorisiert über Differenz-Array + Kumulativsumme statt
-    # iterrows() über jedes Event füllen: +1 bei event_start, -1 bei
-    # event_start+event_time, anschließend cumsum ergibt die Belegung je
-    # Zeitschritt - exakt äquivalent zum vorherigen Event-für-Event-Aufaddieren.
+    # Fill the occupancy from a difference array (+1 at start, -1 at end) and a cumulative sum instead of
+    # iterating over every event.
     events_loc_ids = located_charging_events["location_id"].to_numpy()
     events_start = located_charging_events["event_start"].to_numpy()
     events_end = events_start + located_charging_events["event_time"].to_numpy()
@@ -89,15 +130,12 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
     for loc_id, diff in diff_by_loc.items():
         occupancy_mask[loc_id] = np.cumsum(diff[:-1]).astype(np.int16)
 
-    # Räumlicher Index für street locations
+    # Spatial index of the street locations.
     street_locations_sindex = street_locations.sindex
 
-    # Kandidatensuche/-filterung komplett in numpy statt pandas/shapely pro
-    # Event: .iloc[]-Kopien und .distance()-Aufrufe auf GeoDataFrames haben pro
-    # Aufruf spürbaren Overhead, der sich bei hunderttausenden home_street-
-    # Events in Großstädten (z.B. Stuttgart: ~60k) zu Stunden aufsummiert.
-    # street_locations wurde oben auf einen 0..n-1 RangeIndex zurückgesetzt,
-    # sodass diese Arrays exakt per Position mit street_locations übereinstimmen.
+    # Candidate search and filtering run in numpy: per-event pandas/shapely calls cost hours for hundreds of
+    # thousands of home_street events. street_locations has a 0..n-1 RangeIndex, so the arrays below align
+    # with it by position.
     street_ids_arr = street_locations["location_id"].to_numpy()
     street_points_arr = street_locations["charging_points"].to_numpy()
     street_xy = np.column_stack([
@@ -110,27 +148,14 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
     umverteilte_events = 0
     zugeschlagene_punkte = 0
 
-    # Umverteilungen werden nur GESAMMELT (reassigned_idx/reassigned_loc_id/
-    # reassigned_geom), nicht einzeln in die Schleife hinein geschrieben - ein
-    # einzelnes located_charging_events.at[idx, spalte] = wert pro Treffer
-    # kostet bei Arrow-gestützten Spalten (pandas' neuer Default für "mode"
-    # als string- und "geometry" als object-Spalte) jeweils den Neuaufbau der
-    # KOMPLETTEN Spalte, nicht nur der einen Zelle - bei Hunderttausenden
-    # Treffern quadratisch statt linear. Bestätigt per py-spy: Hamburgs 2037er
-    # public() hing hier über eine Stunde fest (__setitem__ auf einer
-    # Arrow-ChunkedArray, siehe pandas/core/arrays/arrow/array.py). Die drei
-    # Spalten werden nach der Schleife in je einem einzigen vektorisierten
-    # .loc[]-Write gesetzt - exakt gleiches Ergebnis, da occupancy_mask (die
-    # einzige innerhalb der Schleife GELESENE geteilte Struktur) weiterhin
-    # sofort aktualisiert wird und located_charging_events selbst innerhalb
-    # der Schleife nie gelesen wird (home_events ist ein Snapshot von VOR der
-    # Schleife).
+    # Reassignments are only collected in the loop and written once afterwards: assigning cell by cell into
+    # Arrow-backed pandas columns rebuilds the whole column every time (quadratic). This is equivalent because
+    # the loop only reads occupancy_mask, never located_charging_events (home_events is a snapshot).
     reassigned_idx = []
     reassigned_loc_id = []
     reassigned_geom = []
 
-    # Nur home_street-Events durchgehen (statt aller Events mit anschließendem
-    # Skip).
+    # Only home_street events are of interest.
     for row in home_events.itertuples():
         event_point = row.geometry
         start = row.event_start
@@ -138,9 +163,8 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
         old_location_id = row.location_id
         ex, ey = event_point.x, event_point.y
 
-        # Kandidaten in max_distance suchen (Bounding-Box-Query per sindex,
-        # exakte Distanzfilterung danach vektorisiert in numpy statt per
-        # GeoDataFrame.distance()).
+        # Candidates within max_distance: bounding-box query on the spatial index, then exact distance filter
+        # in numpy.
         candidate_idx = street_locations_sindex.intersection(
             (ex - max_distance, ey - max_distance, ex + max_distance, ey + max_distance)
         )
@@ -153,14 +177,14 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
         dist_sq = dx * dx + dy * dy
         within = dist_sq <= max_distance_sq
         if not within.any():
-            continue  # Kein Standort in Reichweite
+            continue  # no street location in range
 
         candidate_idx = candidate_idx[within]
-        # Nächstgelegene Kandidaten zuerst prüfen.
+        # Check the nearest candidates first.
         order = np.argsort(dist_sq[within])
         candidate_idx = candidate_idx[order]
 
-        # Prüfe freie Kapazität in Maske
+        # Take the nearest candidate with a free charging point over the whole event window.
         winner_idx = None
         for cand_idx in candidate_idx:
             loc_id = street_ids_arr[cand_idx]
@@ -171,17 +195,15 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
         if winner_idx is not None:
             new_location_id = street_ids_arr[winner_idx]
 
-            # Ladevent umverteilen - Werte nur sammeln, siehe Kommentar oben;
-            # tatsächlich geschrieben wird erst nach der Schleife.
+            # Only collect the reassignment here; it is written after the loop.
             reassigned_idx.append(row.Index)
             reassigned_loc_id.append(new_location_id)
             reassigned_geom.append(street_geoms[winner_idx])
 
-            # Maske updaten
-            # Abziehen der belegten Zeitschritte von der ursprünglichen home_street Location
+            # Update the occupancy: release the occupied steps at the original home_street location.
             occupancy_mask[old_location_id][start:end] -= 1
 
-            # Hinzufügen der belegten Zeitschritte zu der neuen location_id
+            # Occupy the steps at the new location.
             occupancy_mask[new_location_id][start:end] += 1
 
             umverteilte_events += 1
@@ -192,9 +214,8 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
         located_charging_events.loc[reassigned_idx, "geometry"] = reassigned_geom
 
 
-    # Berechnung der maximalen gleichzeitigen Belegung je Location - vektorisiert
-    # über eine Lookup-Series statt einem .loc[boolean mask]-Scan (O(n)) pro
-    # Location im ursprünglichen Code (das war O(n_locations^2) insgesamt).
+    # Peak simultaneous occupancy per location, aligned to charging_locations via a lookup Series (avoids a
+    # boolean-mask scan per location).
     max_concurrent_demand = pd.Series(
         {loc_id: int(mask.max()) for loc_id, mask in occupancy_mask.items()}
     )
@@ -229,29 +250,49 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
 
     return charging_locations, located_charging_events
 
+
 def park_time_limitation(charging_events, data_dict, charging_use_case):
+    """Shorten the parking (charging) time of events of one use case that fall into a daytime limit window.
 
-    df = charging_events # .loc[charging_events["charging_use_case"] == charging_use_case].copy()
+    Within the daily window [charging_time_limit_start, charging_time_limit_end) the part of a stay that
+    lies inside the window is limited to max(time needed at station power, charging_time_limit_duration).
+    Parts outside the window count in full, and an event that starts within the last
+    charging_time_limit_duration hours of the window is not shortened. The result never exceeds the
+    original duration.
 
-    # if start >= start_grenze and start < end_grenze:
-    #     if (row['energy'] / row['station_charging_capacity'] * 4) > limit_schritte:
-    #         return row['energy'] / row['station_charging_capacity'] * 4
-    #     return min(row['event_time'], limit_schritte)
+    Parameters
+    ----------
+    charging_events : pandas.DataFrame
+        Events with charging_use_case, event_start, event_time (time steps of 15 min), energy (kWh) and
+        station_charging_capacity (kW). Modified in place: event_time of the selected events is
+        overwritten, and the helper columns original_event_time and wurde_begrenzt are added.
+    data_dict : dict
+        Config with charging_time_limit_duration, charging_time_limit_start and charging_time_limit_end
+        (hours / hours of day, e.g. 4, 9, 21).
+    charging_use_case : str
+        Only events with this charging_use_case are shortened (e.g. "street").
 
-    # Die Config-Werte (charging_time_limit_duration/_start/_end) sind Stunden
-    # bzw. Uhrzeiten (4 / 9 / 21), die Zeitachse der Ereignisse läuft aber in
-    # 15-Minuten-Schritten (SimBEV stepsize 15, 96 Schritte je Tag). Bis
-    # 2026-10-22 wurden die Config-Werte unverändert als Schritte gelesen
-    # (Fenster 02:15-05:15 Uhr, Limit 1 h statt 09:00-21:00 Uhr und 4 h) - die
-    # beabsichtigte Tagesbegrenzung griff nie, nachts wurden Ereignisse zu
-    # Unrecht gekürzt. Deshalb hier einmal Stunden -> Schritte umrechnen.
-    tag_laenge = 96 # 24h in 15-Minuten-Schritten
-    schritte_je_stunde = tag_laenge // 24 # 4
-    limit_schritte = data_dict["charging_time_limit_duration"] * schritte_je_stunde # 4h -> 16
-    start_grenze = data_dict["charging_time_limit_start"] * schritte_je_stunde # 9:00 -> 36
-    end_grenze = data_dict["charging_time_limit_end"] * schritte_je_stunde # 21:00 -> 84
+    Returns
+    -------
+    pandas.DataFrame
+        The events with the shortened event_time and a boolean column wurde_begrenzt (True where the
+        duration was reduced); original_event_time is dropped again.
+    """
+
+    df = charging_events
+    # The config values are hours and hours of day, but event times run in 15-minute steps (96 per day), so
+    # convert hours to steps first.
+    tag_laenge = 96  # 24 h in 15-minute steps
+    schritte_je_stunde = tag_laenge // 24  # 4
+    limit_schritte = data_dict["charging_time_limit_duration"] * schritte_je_stunde # 4 h -> 16 steps
+    start_grenze = data_dict["charging_time_limit_start"] * schritte_je_stunde # 09:00 -> step 36
+    end_grenze = data_dict["charging_time_limit_end"] * schritte_je_stunde # 21:00 -> step 84
 
     def begrenze_event(start, dauer, lade):
+        """Return the limited duration (time steps) of one event.
+
+        start : first time step, dauer : original duration (steps), lade : steps needed at station power.
+        """
         ende = start + dauer
 
         neuer_start = start
@@ -274,7 +315,7 @@ def park_time_limitation(charging_events, data_dict, charging_use_case):
             overlap_end = min(teil_ende, fenster_ende)
             overlap = max(0, overlap_end - overlap_start)
 
-            # Ausnahme: Beginn im letzten 4h-Fenster
+            # Exception: an event starting within the last limit window before the window end is kept.
             if neuer_start >= fenster_ende - limit_schritte:
                 neue_dauer += teil_dauer
                 neuer_start += teil_dauer
@@ -290,17 +331,12 @@ def park_time_limitation(charging_events, data_dict, charging_use_case):
 
         return int(min(neue_dauer, dauer))
 
-    # Neue Spalte: Originale Dauer speichern
+    # Keep the original duration to flag shortened events.
     df['original_event_time'] = df['event_time']
 
-    # Vorher: df['event_time'].loc[mask] = df.loc[mask].apply(begrenze_event, axis=1)
-    # - das ist chained assignment und aktualisiert unter Copy-on-Write das
-    #   Original NICHT (siehe pandas ChainedAssignmentError) - die Limitierung
-    #   griff also faktisch nie. Außerdem baut .apply(axis=1) pro Zeile eine
-    #   eigene Series auf, was bei hunderttausenden Events (z.B. "street" in
-    #   Großstädten) sehr langsam ist. Fix: mit .loc[mask, col] = ... in einem
-    #   Schritt zuweisen, und begrenze_event über nackte numpy-Arrays statt
-    #   Row-Objekten aufrufen.
+    # Assign with .loc[mask, col] in one step: chained assignment does not update the original under copy-on-
+    # write, and .apply(axis=1) builds a Series per row (slow for hundreds of thousands of events).
+    # begrenze_event therefore works on plain numpy arrays.
     mask = charging_events["charging_use_case"] == charging_use_case
     if mask.any():
         starts = df.loc[mask, "event_start"].to_numpy()
@@ -316,15 +352,24 @@ def park_time_limitation(charging_events, data_dict, charging_use_case):
 
     return df.drop(columns=['original_event_time'])
 
+
 def check_event_loss(uc_id, n_before, n_after, uc_dict):
-    """Warn (and leave a marker file) when the merge of events with their
-    assigned locations dropped events. distribute_charging_events() gives
-    events NaN as location when a Gemeinde has no candidate at all for the use
-    case, and the inner merge in use_case.py then removes those events without
-    any message - the charged energy simply vanishes from that Gemeinde's
-    output. The marker file WARNING_event_loss_<use_case>.txt in the Gemeinde's
-    result dir is picked up by _verify_year_output.py (gate before the raw
-    dir is deleted)."""
+    """Warn, and leave a marker file, if merging events with their assigned locations dropped events.
+
+    distribute_charging_events() assigns NaN to events when a Gemeinde has no candidate location for the
+    use case, and the inner merge in use_case.py then drops them silently, so the charged energy vanishes
+    from the output. The marker file WARNING_event_loss_<use_case>.txt in the Gemeinde's result dir is
+    picked up by _verify_year_output.py.
+
+    Parameters
+    ----------
+    uc_id : str
+        Use case name, used in the message and the marker file name.
+    n_before, n_after : int
+        Number of events before and after the merge.
+    uc_dict : dict
+        Use case configuration; its "result_dir" (optional) is where the marker file is written.
+    """
     if n_after == n_before:
         return
     lost = n_before - n_after
@@ -341,8 +386,22 @@ def check_event_loss(uc_id, n_before, n_after, uc_dict):
 
 
 def get_id(use_case_id, location_id):
+    """Build integer location ids by prefixing each location id with a one-digit use case code.
 
-    # todo: eliminate float in ids
+    Parameters
+    ----------
+    use_case_id : str
+        Use case name, a key of the internal use_case_map (e.g. "home_detached", "work", "hpc_highway").
+    location_id : pandas.Series
+        Numeric location ids (floats are cast to int).
+
+    Returns
+    -------
+    numpy.ndarray
+        Integer ids, e.g. use case "work" (3) and location 17 give 317.
+    """
+
+    # TODO: eliminate float in ids
 
     use_case_map = {
         "home_detached": "1",
@@ -359,25 +418,34 @@ def get_id(use_case_id, location_id):
     location_id = location_id.astype(int)
     uc_id = use_case_map.get(use_case_id)
 
-    # Vectorized string concat + one bulk astype(int), not a per-row
-    # .apply(lambda x: int(uc_id + x)) - get_id() runs once per EVENT for
-    # every use case call (located_charging_events_gdf["assigned_location"],
-    # potentially millions of rows for a megacity), so a Python-level
-    # function call per row was a real, avoidable cost. Same resulting
-    # values either way (still plain string concatenation under the hood),
-    # just without invoking int() from Python once per row.
+    # Vectorised string concatenation and one bulk astype(int) instead of a per-row int(uc_id + x): this runs
+    # once per event, potentially millions of rows for a megacity.
     ids = (uc_id + location_id.astype(str)).astype(int)
 
     return ids.values.astype(int)
 
-def peak_power_per_location(assigned, starts, ends, capacities, n_locations):
-    """Peak over time of the SUM of the nominal (maximum) charging power of all
-    events that occupy a location at the same time (half-open windows
-    [start, end)). One sweep over the sorted start/end times of all placed
-    events - independent of the order the events were assigned in.
 
-    assigned: float array, location index per event (NaN = unplaced).
-    Returns a float array of length n_locations (0 for locations without events).
+def peak_power_per_location(assigned, starts, ends, capacities, n_locations):
+    """Return the peak over time of the summed nominal charging power of simultaneous events per location.
+
+    Events occupy half-open windows [start, end). One sweep over the sorted start/end times of all placed
+    events, independent of the order in which the events were assigned.
+
+    Parameters
+    ----------
+    assigned : numpy.ndarray
+        Float array with the location index per event (NaN = event not placed).
+    starts, ends : array-like
+        Start and end time step (15 min) per event.
+    capacities : array-like
+        Nominal charging power per event, kW.
+    n_locations : int
+        Number of locations (length of the result).
+
+    Returns
+    -------
+    numpy.ndarray
+        Float array of length n_locations, peak power in kW (0 for locations without events).
     """
     placed = ~np.isnan(assigned)
     out = np.zeros(n_locations, dtype=np.float64)
@@ -388,7 +456,7 @@ def peak_power_per_location(assigned, starts, ends, capacities, n_locations):
     end = np.maximum(np.asarray(ends)[placed].astype(np.int64), start + 1)
     power = np.asarray(capacities)[placed].astype(np.float64)
     width = (int(end.max()) + 1) * 2
-    # at equal time a window that ends sorts before one that starts (half-open)
+    # At equal time a window that ends sorts before one that starts (half-open windows).
     keys = np.concatenate([loc * width + start * 2 + 1, loc * width + end * 2])
     delta = np.concatenate([power, -power])
     order = np.argsort(keys, kind="stable")
@@ -401,15 +469,30 @@ def peak_power_per_location(assigned, starts, ends, capacities, n_locations):
 
 
 def installed_capacity_from_peak(charging_points, seed_points, seed_capacity, peak_power):
-    """Mean power per charging point such that charging_points * mean equals the
-    installed power of the location: the peak simultaneous nominal power of its
-    events, but never less than the installed power it was seeded with (real
-    BNetzA / previous-year capacity: seed_points * seed_capacity).
+    """Return the mean power per charging point such that charging_points * mean equals the installed power.
 
-    Replaces the old running mean with a "bump to the maximum" rule, whose
-    result depended on the order of the events: points with 22 kW and 150 kW
-    events could end up rated 3 x 150 kW although at most 2 x 150 + 22 kW were
-    ever needed at the same time."""
+    Installed power is the peak simultaneous nominal power of the location's events, but never less than
+    the power it was seeded with (real BNetzA / previous-year capacity, seed_points * seed_capacity). This
+    rule does not depend on the order of the events, unlike a running mean with a "bump to the maximum"
+    rule.
+
+    Parameters
+    ----------
+    charging_points : numpy.ndarray
+        Final number of charging points per location.
+    seed_points : numpy.ndarray
+        Charging points each location was seeded with.
+    seed_capacity : numpy.ndarray
+        Mean power per seeded point, kW.
+    peak_power : numpy.ndarray
+        Peak simultaneous nominal power of the placed events per location, kW
+        (see peak_power_per_location).
+
+    Returns
+    -------
+    numpy.ndarray
+        Mean power per charging point in kW (0 where a location has no points).
+    """
     installed = np.maximum(seed_points * seed_capacity, peak_power)
     return np.where(charging_points > 0, installed / np.maximum(charging_points, 1), 0.0)
 
@@ -419,10 +502,9 @@ def distribute_charging_events(
     events: pd.DataFrame,
     weight_column: str,
     simulation_steps: int,
-    fill_existing_first: bool = True,  # Old behavior
+    fill_existing_first: bool = True,
     rng: np.random.Generator = None,
-    #home_street: bool = False,
-    fill_existing_only: bool = False,  # New behavior
+    fill_existing_only: bool = False,
     availability_mask: np.array = None,
     flexibility_multi_use: int = 0,
     return_mask: bool = False,
@@ -433,41 +515,78 @@ def distribute_charging_events(
     existing_capacity_column: str = None,
     max_reuse_search: int = 5_000,
 ):
-    """
-    Distributes charging events to locations with optional random assignment.
-    Tracks number of charging points and average charging capacity per location.
-    If 'fill_existing_only' is True, only existing charging points are filled.
+    """Assign every event to a candidate location, opening charging points where needed.
 
-    existing_points_column/existing_capacity_column: optional column names in
-    `locations` giving already-existing real-world charging_points/capacity
-    (e.g. from the BNetzA Ladesaeulenregister) to seed a location with instead
-    of starting at 0. Since the assignment loop below already prefers reusing
-    a location with free capacity over opening a new one, this alone makes
-    existing infrastructure get filled before any new location is proposed -
-    no separate "existing first" pass needed.
+    Per event the algorithm tries, in this order:
 
-    max_reuse_search caps how many currently-opened locations the reuse
-    search below checks per event (same idea as
-    distribute_charging_events_per_vehicle's max_reuse_candidates). This used
-    to be unbounded on the assumption that "opened" - within one Gemeinde's
-    one use case, not nationwide - stays a few thousand at most even for the
-    largest city, so a single vectorized numpy call over all of them would
-    stay fast. True for 2024 (opened_list starts empty, only grows from
-    genuinely-new-in-that-Gemeinde placements) but not from 2037 onward:
-    opened_list is now SEEDED with the previous scenario year's real
-    infrastructure (existing_points_column) and keeps growing over a whole
-    year of events, and `availability` is memmap-backed (see
-    _new_availability_array) - confirmed via py-spy that Berlin's 2037
-    public() was stuck for over an hour on exactly this line, doing a fresh
-    np.array(opened_list) fancy-index gather out of the memmap array on
-    every single event. Random subsample, not a fixed truncation, for the
-    same reason Phase 1's max_existing_search uses one (see
-    distribute_charging_events_per_vehicle) - every opened location keeps a
-    fair chance of being found free by SOME event over the run instead of
-    permanently favoring whichever happen to sort first.
+    1. Phase 1 - existing infrastructure: locations seeded with charging points (existing_points_column),
+       if one is free for the event's whole window; drawn weighted by installed point count.
+    2. Phase 2 - reuse (only if fill_existing_first): a random subsample (at most max_reuse_search) of the
+       already opened locations (charging_points > 0) with a free point; drawn weighted by weight_column.
+    3. Phase 3 - open a new point: a location is drawn by weight_column and gains one charging point.
+
+    A location is free if its occupancy during the window is below its number of charging points. The
+    installed power per location is finally derived from the peak simultaneous nominal power of its events
+    (see installed_capacity_from_peak), never below the seeded power.
+
+    Parameters
+    ----------
+    locations : geopandas.GeoDataFrame
+        Candidate locations; the index is moved into a column (reset_index) and re-created as
+        0..n-1 + location_id_start.
+    events : pandas.DataFrame
+        Charging events with event_start, event_time (time steps of 15 min) and
+        station_charging_capacity (kW).
+    weight_column : str
+        Column of `locations` with the draw weight of a candidate. NaN counts as 0; if all weights are
+        0, candidates are drawn uniformly.
+    simulation_steps : int
+        Length of the time axis (15-minute steps) of the availability matrix.
+    fill_existing_first : bool, default True
+        Enable Phase 2 (reuse of opened locations before opening a new one).
+    rng : numpy.random.Generator
+        Random generator (required).
+    fill_existing_only : bool, default False
+        Delegate to distribute_charging_events_fill_existing_only (no new charging points).
+    availability_mask : numpy.ndarray, optional
+        Occupancy matrix; only used with fill_existing_only.
+    flexibility_multi_use : int, default 0
+        Maximum shift in time steps; only used with fill_existing_only.
+    return_mask : bool, default False
+        Also return the availability matrix.
+    seed : int
+        Unused (the passed `rng` is used).
+    additional_street_input : bool, default False
+        Passed to the fill_existing_only variant; otherwise only resets the unused availability_mask.
+    location_id_start : int, default 0
+        Offset added to the location index and to assigned_location.
+    existing_points_column, existing_capacity_column : str, optional
+        Columns of `locations` with already existing charging points and their mean power (kW), e.g.
+        from the BNetzA register or the previous scenario year. They seed the locations instead of
+        starting at 0.
+    max_reuse_search : int, default 5000
+        Upper limit on the opened locations examined by Phase 2 per event. A random subsample keeps
+        every opened location with a chance of being found free, while bounding the per-event cost
+        (the opened set can grow to many thousands, especially when seeded with prior-year sites).
+
+    Returns
+    -------
+    locations : geopandas.GeoDataFrame
+        Locations with the added columns charging_points (int) and average_charging_capacity (kW per
+        point, rounded to int).
+    events : pandas.DataFrame
+        Copy of the events with assigned_location (float: location index + location_id_start; NaN if no
+        candidate exists).
+    availability : numpy.ndarray
+        Only if return_mask: occupancy matrix (n_locations, simulation_steps), dtype uint16 (memmap if a
+        scratch dir is configured).
+
+    Notes
+    -----
+    - uint16 is needed for the occupancy counter: at 2037/2045 fleet sizes a single site can require more
+      than 255 simultaneous points.
+    - Without candidate locations the events are returned unplaced (NaN).
     """
-    # reset seed so that the locations are always the same
-    #rng = np.random.default_rng(seed)
 
     if fill_existing_only:
         return distribute_charging_events_fill_existing_only(
@@ -475,18 +594,12 @@ def distribute_charging_events(
             additional_street_input= additional_street_input, location_id_start=location_id_start
         )
 
-    # if home_street:
-    #     n_locations_home_street = len(locations[locations["mode"]== "home_street"])
-    #     n_locations_not_home_street = len(locations[locations["mode"]== "not_home_street"])
-    #
-    # else:
     n_locations = len(locations)
     n_events = len(events)
 
     if n_locations == 0:
-        # No candidate locations at all (e.g. a use case's area/weight filter
-        # eliminated every candidate for this Gemeinde) - rng.choice(0, ...)
-        # would raise ValueError below; nothing can be assigned instead.
+        # No candidate at all (e.g. the use case's area/weight filter removed every candidate): nothing can be
+        # assigned, and rng.choice(0, ...) would raise.
         locations = locations.reset_index().copy()
         locations["charging_points"] = pd.array([], dtype="int64")
         locations["average_charging_capacity"] = pd.array([], dtype="int64")
@@ -497,18 +610,9 @@ def distribute_charging_events(
             return locations, events, np.zeros((0, simulation_steps), dtype=np.uint8)
         return locations, events
 
-    # Normalize weights
-    # NaN in the weight column (e.g. a merged candidate source with some
-    # rows missing a computed area) would otherwise poison the whole
-    # probabilities array and crash rng.choice - treat it as zero weight
-    # (never picked) instead. If EVERY candidate ends up zero-weight (e.g. a
-    # small Gemeinde where this weight column is entirely missing/zero), fall
-    # back to uniform probabilities instead of dividing by a zero sum, which
-    # would make every entry NaN and crash rng.choice just the same.
-    # astype(float64): pd.concat with an empty, object-dtype sibling frame
-    # (e.g. a use case's other candidate layer being empty for this Gemeinde)
-    # silently upcasts an otherwise-numeric weight column to object dtype -
-    # rng.choice then fails to cast the resulting probabilities to float64.
+    # Normalise the weights. NaN counts as zero weight (never drawn); if all weights are zero, fall back to
+    # uniform probabilities. astype(float64) guards against object dtype after a pd.concat with an empty
+    # frame.
     weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
     weights_sum = weights.sum()
     if weights_sum > 0:
@@ -516,47 +620,19 @@ def distribute_charging_events(
     else:
         probabilities = np.full(n_locations, 1.0 / n_locations)
 
-    # Initial setup
-
     locations = locations.reset_index().copy()
 
     assigned_locations = np.full(n_events, np.nan)
 
-    # Create availability matrix: rows=locations, cols=timesteps
-    # uint8 instead of the platform default (int64): occupancy counts per
-    # location/timestep are always small (94 charging_points was the largest
-    # ever observed across a full nationwide run - comfortably under uint8's
-    # 255 ceiling), and at full-year simulation_steps (~35000, vs. the
-    # original single-region pipeline's hardcoded 2000 - a ~17.5x bigger time
-    # axis) this matrix is the dominant memory cost for large candidate pools
-    # in big cities - confirmed responsible for an out-of-memory crash
-    # (single 12.2GB allocation failing despite 256GB system RAM, most
-    # likely address-space fragmentation from a long-running worker process
-    # cycling through many differently-sized arrays across thousands of
-    # Gemeinden) on Kiel/Luebeck's home_apartment/home_detached candidates.
-    # uint8 halves this vs. the previous int16 (an 8x reduction vs. the
-    # platform default int64).
-    # uint16 (changed from uint8, 2026-10-21): the "94 charging_points was the
-    # largest ever observed" assumption above does not hold at the 2037/2045
-    # fleet sizes - a single hpc_highway/retail/depot site can need >255
-    # simultaneous points. With uint8 the occupancy counter wraps at 256 and
-    # `in_use < required` (required = charging_points = 256 > uint8 max 255)
-    # then stays true forever, so the site accepts every further event without
-    # opening new points: charging_points freezes at exactly 256 while the real
-    # concurrent load reaches ~10x the installed power (confirmed: 99-102
-    # locations with exactly 256 points in 2037/2045, 33-42 of them overloaded).
-    # uint16 allows up to 65,535 simultaneous points per site.
+    # Availability matrix (rows = locations, columns = time steps) holding the number of simultaneous events.
+    # uint16: a single site can need more than 255 simultaneous points at 2037/2045 fleet sizes, and a uint8
+    # counter would wrap at 256, making `in_use < required` stay true forever (no more points opened, load far
+    # above installed power). The matrix dominates memory for large candidate pools.
     availability = _new_availability_array(n_locations, simulation_steps, np.uint16)
 
-    # Plain numpy arrays instead of DataFrame .at[]/.values lookups inside the
-    # hot loop, and the "reuse if free" search below is restricted to
-    # currently-opened locations (charging_points > 0) instead of scanning
-    # all n_locations every event - locations with 0 points can never satisfy
-    # in_use < required anyway (0 < 0 is False), so this is exact, not an
-    # approximation, and is what makes this loop tractable for the
-    # full-year-of-events volumes the DE-wide pipeline produces for large
-    # cities (previously O(n_events * n_locations), now bounded by the number
-    # of locations actually in use so far).
+    # Plain numpy arrays instead of DataFrame lookups in the hot loop. The reuse search only considers opened
+    # locations (charging_points > 0): locations with 0 points can never satisfy in_use < required, so
+    # restricting the search is exact.
     if existing_points_column and existing_points_column in locations.columns:
         charging_points = locations[existing_points_column].fillna(0).to_numpy().astype(np.int64)
     else:
@@ -566,25 +642,15 @@ def distribute_charging_events(
     else:
         average_charging_capacity = np.zeros(n_locations, dtype=np.float64)
 
-    # Real-world existing infrastructure (e.g. BNetzA Ladesaeulenregister)
-    # gets a dedicated first-priority pass below, weighted by how many
-    # charging points each site already has - not by weight_column (which is
-    # meant for placing NEW candidates and can be very unevenly distributed,
-    # e.g. by area/POI density). Captured once, before the loop, so this
-    # weighting reflects the real installed capacity even if a location
-    # later gains additional simulated points via the normal fallback path.
+    # Existing infrastructure (e.g. BNetzA register) gets a first-priority pass (Phase 1), weighted by its
+    # installed point count rather than by weight_column (which is meant for new candidates). Captured before
+    # the loop so that the weighting stays fixed even if a location later gains simulated points.
     seed_points = charging_points.copy()          # installed capacity this location was seeded with
     seed_capacity = average_charging_capacity.copy()
     existing_idx = np.nonzero(charging_points)[0]
     existing_weight = charging_points[existing_idx].astype(np.float64)
-    # Compact, contiguous mirror of just existing_idx's own rows of
-    # `availability` - see the identical fix (with the full rationale) in
-    # distribute_charging_events_per_vehicle. n_locations here (every
-    # candidate for this use case, e.g. every retail parking lot or public
-    # street-parking spot in the Gemeinde) can still be far bigger than
-    # existing_idx (only the ones with real pre-existing infrastructure), so
-    # the same scattered-gather-out-of-a-huge-array cost applies to Phase 1
-    # below on every one of this use case's events.
+    # Compact contiguous RAM mirror of existing_idx's rows of `availability`: avoids a scattered gather out of
+    # the large (possibly memmap) matrix in Phase 1 for every event.
     existing_availability = availability[existing_idx, :].copy()
     existing_pos = {int(loc): i for i, loc in enumerate(existing_idx)}
 
@@ -592,32 +658,16 @@ def distribute_charging_events(
     event_time_arr = events["event_time"].to_numpy()
     capacity_arr = events["station_charging_capacity"].to_numpy()
 
-
     progress_step = (n_events // 10000 + 1) if n_events > 10000 else None
 
-    # Incrementally tracked instead of np.nonzero(charging_points) freshly
-    # every event - that recomputation, plus fancy-indexing availability with
-    # the full (potentially thousands-large) opened set, is what made this
-    # loop scale with the number of opened locations instead of just the
-    # event count. Seeded with whatever's already opened (e.g. pre-seeded
-    # existing infrastructure) before the loop starts.
+    # Opened locations (charging_points > 0), tracked incrementally instead of np.nonzero() per event. Seeded
+    # with the already opened (existing) locations.
     opened_list = list(np.nonzero(charging_points)[0])
 
-    # Compact, growable RAM mirror of just opened_list's own rows of
-    # `availability` - same idea as existing_availability above, but for the
-    # (much larger, dynamically growing) set of ALL opened locations, not
-    # just the ones with real pre-existing infrastructure. This is the fix
-    # for the bottleneck max_reuse_search's docstring above describes: even
-    # capped at max_reuse_search candidates, fancy-indexing `availability`
-    # (memmap-backed) with a random row selection forces genuine scattered
-    # disk reads every single event, with no locality to exploit - py-spy
-    # confirmed this exact line dominated Berlin's 2037 public() runtime.
-    # Grown by doubling (like a Python list's own amortized growth) rather
-    # than pre-allocated to n_locations rows, which would recreate the exact
-    # memory-pressure problem `availability` itself is memmap-backed to
-    # avoid for a megacity's full candidate pool. A newly-opened location's
-    # row starts all-zero without reading anything from the memmap - it has
-    # never been booked before, by definition of "was_unopened" below.
+    # Compact, growable RAM mirror of the opened locations' rows of `availability` (row i belongs to
+    # opened_list[i], see opened_pos). Avoids scattered memmap reads in Phase 2 on every event. Grown by
+    # doubling rather than pre-allocated for all n_locations (memory); a newly opened location's row starts at
+    # zero because it has never been booked.
     opened_pos = {}
     opened_capacity = max(len(opened_list) * 2, 64)
     opened_availability = np.zeros((opened_capacity, simulation_steps), dtype=availability.dtype)
@@ -634,11 +684,8 @@ def distribute_charging_events(
 
         assigned = None
 
-        # Phase 1: real existing infrastructure first, weighted by installed
-        # charging-point count. Only fall through to the normal methodology
-        # (reuse any opened location, else open a new one, both weighted by
-        # weight_column) once every existing site is full for this event's
-        # time window.
+        # Phase 1: existing infrastructure first, weighted by installed point count. Phase 2/3 are only
+        # reached if every existing site is full during this event's window.
         if existing_idx.size:
             in_use_existing = existing_availability[:, start:end].max(axis=1)
             free_existing_mask = in_use_existing < charging_points[existing_idx]
@@ -660,18 +707,9 @@ def distribute_charging_events(
                 pass
 
             if opened_list:
-                # Sample POSITIONS (into opened_list/opened_availability),
-                # not location ids directly - opened_list's own row order
-                # exactly matches opened_availability's row order (see the
-                # mirror's own setup comment above), so a position doubles
-                # as a free index into both arrays with one vectorized
-                # gather (opened_arr[positions]) instead of a per-candidate
-                # opened_pos[...] dict lookup. A first version of this fix
-                # did exactly that per-candidate dict lookup (up to
-                # max_reuse_search of them, every single event) and measured
-                # SLOWER than the original memmap-scatter-read version it
-                # was meant to replace - the Python-level lookup loop itself
-                # dominated, not the memmap access it avoided.
+                # Phase 2: sample POSITIONS into opened_list / opened_availability (same row order) so that
+                # one vectorised gather replaces per-candidate dict lookups, which were slower than the memmap
+                # read.
                 opened_arr = np.asarray(opened_list)
                 n_opened = len(opened_arr)
                 if n_opened > max_reuse_search:
@@ -683,20 +721,9 @@ def distribute_charging_events(
                 required = charging_points[search_idx]
                 free_mask = in_use < required
                 if free_mask.any():
-                    # Weighted pick among the free candidates (by the same
-                    # weight_column used to open new locations) instead of
-                    # always the first free index in search_idx. The plain
-                    # "first free wins" rule is invisible when locations open
-                    # one-by-one via weighted random draws, but with
-                    # pre-seeded existing infrastructure (existing_points_
-                    # column) dozens of locations can start "open"
-                    # simultaneously in arbitrary file order - "first free
-                    # wins" then piles all demand onto whichever few rows
-                    # happen to come first and never saturate, leaving the
-                    # rest of the real infrastructure with zero events even
-                    # though it's included in the output (observed for
-                    # Flensburg's hpc_urban: 40 pre-seeded locations, only 3
-                    # ever got an event).
+                    # Weighted pick among the free candidates (by weight_column) instead of "first free wins":
+                    # with pre-seeded locations that all start open, "first free wins" piles the demand on the
+                    # first few rows and leaves the rest of the existing infrastructure unused.
                     free_idx = search_idx[free_mask]
                     free_weights = probabilities[free_idx]
                     weight_sum = free_weights.sum()
@@ -705,6 +732,7 @@ def distribute_charging_events(
                     else:
                         assigned = rng.choice(free_idx)
 
+        # Phase 3: open a new charging point at a location drawn by weight_column.
         if assigned is None:
             assigned = rng.choice(n_locations, p=probabilities)
             was_unopened = charging_points[assigned] == 0
@@ -722,17 +750,9 @@ def distribute_charging_events(
                     opened_availability = grown
                 opened_pos[int(assigned)] = len(opened_pos)
 
-        # Reusing an existing point (Phase 1/2 above) never touches
-        # average_charging_capacity - only the "open a brand-new point"
-        # branch above updates it. A real existing-infrastructure site (e.g.
-        # BNetzA) can be seeded with a low rated capacity (a small
-        # "Normalladeeinrichtung" can average under 1 kW per point) yet still
-        # get picked, via slot availability alone, for an event needing far
-        # more power (confirmed: 22-50 kW SimBEV events reused BNetzA points
-        # rated ~0.5-0.925 kW). Bump the recorded capacity up to whatever was
-        # actually drawn here instead of leaving a stale, too-low value -
-        # never bump it down, since other events at this same location may
-        # still need its full existing rating.
+        # Reusing a point (Phase 1/2) does not touch average_charging_capacity. Raise the recorded rating to
+        # this event's power (a seeded site can have a very low rating) but never lower it, since other events
+        # at the location may need the full rating.
         if capacity > average_charging_capacity[assigned]:
             average_charging_capacity[assigned] = capacity
 
@@ -752,13 +772,12 @@ def distribute_charging_events(
 
 
     # Installed power = peak simultaneous nominal power of the placed events (see
-    # installed_capacity_from_peak). The running mean / bump rule inside the loop
-    # above is not used for the result any more.
+    # installed_capacity_from_peak); the running mean in the loop is not used for the result.
     peak_power = peak_power_per_location(assigned_locations, event_start_arr,
                                          event_start_arr + event_time_arr, capacity_arr, n_locations)
     average_charging_capacity = installed_capacity_from_peak(charging_points, seed_points, seed_capacity, peak_power)
     locations["charging_points"] = charging_points
-    locations["average_charging_capacity"] = np.rint(average_charging_capacity).astype(int)  # gerundet (früher abgeschnitten: 36,9 -> 36)
+    locations["average_charging_capacity"] = np.rint(average_charging_capacity).astype(int)  # rounded to int
 
     events = events.copy()
     events["assigned_location"] = assigned_locations + location_id_start
@@ -769,6 +788,7 @@ def distribute_charging_events(
         return locations, events, availability
     else:
         return locations, events
+
 
 def distribute_charging_events_per_vehicle(
     locations: gpd.GeoDataFrame,
@@ -786,59 +806,70 @@ def distribute_charging_events_per_vehicle(
     label: str = None,
     max_points_per_location: int = None,
 ):
-    """
-    Same idea as distribute_charging_events (fill_existing_first=True), but
-    assigns ONE location per distinct value of `vehicle_column` and applies
-    it to every event in that group, instead of choosing a location
-    independently per event.
+    """Assign one location per vehicle: all events of a vehicle share the same location.
 
-    Why: a real vehicle always charges at the same home location and the same
-    work location (barring a house move or job change, which this pipeline
-    doesn't model) - assigning each event independently would scatter the
-    same car's repeated home/work charging across many different candidate
-    buildings, which is physically wrong. Use this for home/work; retail,
-    public street charging, hpc and depot are genuinely different-location
-    visits each time and should keep using distribute_charging_events as-is.
+    Same idea as distribute_charging_events (fill_existing_first=True), but the location is chosen once per
+    distinct value of `vehicle_column`. A real vehicle charges at the same home / work location every time;
+    choosing per event would scatter one car's charging over many buildings. Use it for home and work;
+    retail, public, hpc and depot are different visits each time and use distribute_charging_events.
 
-    max_reuse_candidates caps how many already-opened locations Phase 2 below
-    checks for a fit before giving up and opening a new one. Originally had
-    to be small (200): Phase 2 used to be a Python-level loop over the
-    opened-locations list, and for home charging in a large city - where
-    almost every vehicle needs its own dedicated point anyway (households
-    don't share another household's wallbox) - that check is real work that
-    essentially always fails, making the whole function scale as
-    O(n_vehicles^2) and making it intractable for a big city (confirmed:
-    Stuttgart with ~21k vehicles took 20+ minutes on just home_apartment
-    before this cap was first added). Phase 2 is now vectorized (one numpy
-    check across the whole search_pool per time window, not a Python loop -
-    see below), so a much larger cap costs little per check; raised to
-    20,000 to check more of the (potentially very large, for a big city)
-    opened-locations list for a genuine reuse before giving up and opening a
-    new one, instead of just the 200 most recently opened.
+    Per vehicle the algorithm tries, in this order:
 
-    Unlike Phase 1's existing_idx (fixed size for the whole run - see that
-    section's comment on why vectorizing alone was enough there), opened_list
-    GROWS as this loop runs - every vehicle that opens a genuinely new
-    location appends to it, so it can approach the vehicle count itself by
-    the end of a big city's home charging (most vehicles need their own
-    dedicated point; households don't share a wallbox). A cap therefore still
-    matters here even after vectorizing: removing it entirely would make the
-    per-vehicle search size grow with how far into the loop that vehicle is,
-    making total work O(n_vehicles^2) again regardless of how fast each
-    individual check is - the same class of blowup Phase 1 had, just via
-    list growth instead of an unbounded per-candidate Python loop.
+    1. Phase 1 - existing infrastructure (seeded locations): a random subsample of existing_idx; a location
+       fits if it has a free point in EVERY time window of the vehicle. Drawn weighted by seeded points.
+    2. Phase 2 - reuse: the most recently opened max_reuse_candidates locations; the first that fits wins.
+    3. Phase 3 - open points: a location is drawn by weight_column and gets as many additional points as
+       are needed to cover the worst overlap of the vehicle's windows (usually 1).
 
-    max_points_per_location (None = no limit): once a location has this many
-    charging points, no further points are OPENED there - the fallback draw
-    (a vehicle that fits nowhere yet) then only picks among locations still
-    below the limit. Re-using free capacity (Phase 1/2) never adds points and
-    is unaffected, and a vehicle whose windows overlap several already-booked
-    slots can push a location marginally past the limit (needed > 1), since
-    clipping would break "concurrent vehicles <= charging_points". Only if
-    EVERY location is at the limit does a vehicle fall back to the uncapped
-    draw (counted and reported at the end). Used for work(): the area-based
-    candidate weights are extremely skewed, so single employers otherwise
-    collect thousands of charging points.
+    Parameters
+    ----------
+    locations : geopandas.GeoDataFrame
+        Candidate locations (index moved into a column, then re-created as 0..n-1 + location_id_start).
+    events : pandas.DataFrame
+        Events with event_start, event_time (time steps of 15 min), station_charging_capacity (kW) and
+        `vehicle_column`. Zero-length events count as one step.
+    weight_column : str
+        Column of `locations` with the draw weight. NaN counts as 0; if all weights are 0, uniform.
+    simulation_steps : int
+        Length of the time axis (15-minute steps) of the availability matrix.
+    vehicle_column : str
+        Column identifying the vehicle; one location is chosen per distinct value.
+    rng : numpy.random.Generator
+        Random generator (required).
+    return_mask : bool, default False
+        Also return the availability matrix.
+    location_id_start : int, default 0
+        Offset added to the location index and to assigned_location.
+    max_reuse_candidates : int, default 20000
+        Phase 2 only checks this many most recently opened locations. The opened list grows during the run
+        (up to the number of vehicles for home charging, where most vehicles need their own point), so
+        without a cap the total work would be quadratic in the number of vehicles.
+    max_existing_search : int, default 10000
+        Upper limit of the Phase 1 search width (random subsample of existing_idx, drawn per vehicle; a
+        fixed truncation would hide the other existing locations for the whole run). The effective width
+        is min(max_existing_search, max(500, 27000 * 10000 // n_vehicles)), so that the total Phase 1
+        cost per Gemeinde stays roughly constant for large cities.
+    existing_points_column, existing_capacity_column : str, optional
+        Columns of `locations` with already existing charging points and their mean power (kW), e.g. real
+        infrastructure or the previous scenario year (see location_registry.py).
+    label : str, optional
+        Name used in progress and warning messages.
+    max_points_per_location : int, optional
+        If set, no points are OPENED at a location that already has this many; the Phase 3 draw then only
+        picks locations below the limit. Reusing free capacity (Phase 1/2) is unaffected, and a vehicle
+        with several overlapping booked windows may push a location slightly past the limit (clipping
+        would break "concurrent vehicles <= charging_points"). If every location is at the limit, the
+        uncapped draw is used and the number of such vehicles is reported. Used for work(), whose
+        area-based weights are very skewed.
+
+    Returns
+    -------
+    locations : geopandas.GeoDataFrame
+        Locations with charging_points (int) and average_charging_capacity (kW per point, int).
+    events : pandas.DataFrame
+        Copy of the events with assigned_location (float, NaN if there is no candidate).
+    availability : numpy.ndarray
+        Only if return_mask: occupancy matrix (n_locations, simulation_steps), dtype int16.
     """
     n_locations = len(locations)
     n_events = len(events)
@@ -854,17 +885,9 @@ def distribute_charging_events_per_vehicle(
             return locations, events, np.zeros((0, simulation_steps), dtype=np.uint8)
         return locations, events
 
-    # NaN in the weight column (e.g. a merged candidate source with some
-    # rows missing a computed area) would otherwise poison the whole
-    # probabilities array and crash rng.choice - treat it as zero weight
-    # (never picked) instead. If EVERY candidate ends up zero-weight (e.g. a
-    # small Gemeinde where this weight column is entirely missing/zero), fall
-    # back to uniform probabilities instead of dividing by a zero sum, which
-    # would make every entry NaN and crash rng.choice just the same.
-    # astype(float64): pd.concat with an empty, object-dtype sibling frame
-    # (e.g. a use case's other candidate layer being empty for this Gemeinde)
-    # silently upcasts an otherwise-numeric weight column to object dtype -
-    # rng.choice then fails to cast the resulting probabilities to float64.
+    # Normalise the weights. NaN counts as zero weight (never drawn); if all weights are zero, fall back to
+    # uniform probabilities. astype(float64) guards against object dtype after a pd.concat with an empty
+    # frame.
     weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
     weights_sum = weights.sum()
     if weights_sum > 0:
@@ -873,9 +896,8 @@ def distribute_charging_events_per_vehicle(
         probabilities = np.full(n_locations, 1.0 / n_locations)
     locations = locations.reset_index().copy()
 
-    # Seed from real existing infrastructure or a prior scenario year's own
-    # output (see location_registry.py) instead of starting empty - same
-    # idea as distribute_charging_events(), now also available for home/work.
+    # Seed from real existing infrastructure or the previous scenario year's output (see location_registry.py)
+    # instead of starting empty.
     if existing_points_column and existing_points_column in locations.columns:
         charging_points = locations[existing_points_column].fillna(0).to_numpy().astype(np.int64)
     else:
@@ -887,31 +909,16 @@ def distribute_charging_events_per_vehicle(
     availability = _new_availability_array(n_locations, simulation_steps, np.int16)
     assigned_locations = np.full(n_events, np.nan)
 
-    # Existing locations get first priority, weighted by their real installed
-    # point count rather than the generic weight_column (see
-    # distribute_charging_events() for the full rationale) - captured once,
-    # before any vehicle grows a location's charging_points further.
+    # Existing locations get first priority, weighted by their installed point count rather than weight_column
+    # (see distribute_charging_events()). Captured before any vehicle adds points.
     seed_points = charging_points.copy()          # installed capacity this location was seeded with
     seed_capacity = average_charging_capacity.copy()
     existing_idx = np.nonzero(charging_points)[0]
     existing_weight = charging_points[existing_idx].astype(np.float64)
 
-    # A dedicated, small, CONTIGUOUS mirror of just existing_idx's own rows
-    # of `availability` - Phase 1 below checks it on every one of
-    # potentially hundreds of thousands of vehicles for a big city, and
-    # `availability` itself is (n_locations, simulation_steps) where
-    # n_locations is EVERY candidate (e.g. every building in a Gemeinde),
-    # not just existing_idx's real-infrastructure subset - could be a
-    # multi-GB array. Fancy-indexing scattered rows out of a huge array on
-    # every vehicle is a random-access gather, which is memory-bandwidth-
-    # bound and cache-unfriendly regardless of being vectorized (confirmed:
-    # Berlin's 2037 home_apartment placement, ~226k vehicles, was still only
-    # managing ~3-5 vehicles/second after Phase 1 was vectorized - projected
-    # 12-20+ hours for this one stage alone). A small, contiguous copy turns
-    # every check into a cheap slice instead of a scattered gather. Kept in
-    # sync explicitly (see the "existing_availability" update right after
-    # every `availability[assigned, ...]` write below) only for the
-    # candidates that are actually in existing_idx.
+    # Small contiguous copy of existing_idx's rows of `availability`: Phase 1 then needs a cheap slice per
+    # vehicle instead of a scattered gather from the (possibly multi-GB) full matrix. Kept in sync wherever
+    # availability is updated for one of these locations.
     existing_availability = availability[existing_idx, :].copy()
     existing_pos = {int(loc): i for i, loc in enumerate(existing_idx)}
 
@@ -923,48 +930,18 @@ def distribute_charging_events_per_vehicle(
     vehicle_groups = events.groupby(vehicle_column, sort=False).indices
 
     n_groups = len(vehicle_groups)
-    # Prints at most ~8 times regardless of n_groups (a big city's home
-    # charging can have 500k+ distinct vehicles). Was capped at ~200 prints,
-    # each a flush=True console write - across 8 use cases x 10,747
-    # Gemeinden that's up to ~17M synchronous console writes over a full
-    # nationwide run, a real wall-clock cost and suspected contributor to
-    # conhost.exe hangs observed during the 2037 run (confirmed via Windows
-    # Reliability Monitor + Application-log "Application Hang" events for
-    # conhost.exe coinciding with two of three unexplained process-tree
-    # deaths that day). Cut down to ~8 for basic progress visibility without
-    # the console-flooding volume.
+    # At most ~8 progress lines per call: console writes across a nationwide run are a measurable cost.
     progress_step = max(1, n_groups // 8)
 
-    # Phase 1's own per-vehicle cost is already bounded by max_existing_search
-    # (see below), but that only caps the WIDTH of each vehicle's search, not
-    # how many vehicles pay that cost - total Phase 1 work is O(n_groups *
-    # max_existing_search * avg_windows_per_vehicle), so a fixed width that's
-    # fine for a mid-size Gemeinde becomes intractable purely because
-    # n_groups is 10x+ larger at megacity scale. Confirmed: 10,000 width, 27k
-    # vehicles (a mid-size Gemeinde's home_detached) finished in 352s: 10,000
-    # width, ~226k vehicles (Berlin's 2037 home_apartment, where existing_idx
-    # is populated for the first time from real 2024 infrastructure) still
-    # only managed ~3-5 vehicles/sec even after vectorizing - projected
-    # 12-20+ hours for that one stage alone. Scale the width down as
-    # n_groups grows so total Phase 1 cost per Gemeinde stays roughly
-    # constant regardless of city size, instead of only bounding the
-    # per-vehicle cost and letting the city-size multiplier through
-    # unchecked. Budget calibrated against the 27k-vehicle/10,000-width run
-    # that completed in 352s (~2.7M vehicle*width "budget units"); floor of
-    # 500 keeps even the largest cities' Phase 1 matching non-trivial rather
-    # than reducing it to a coin flip.
+    # Phase 1 costs O(n_groups * search width * windows per vehicle). Scale the width down as the number of
+    # vehicles grows so the total cost per Gemeinde stays roughly constant (budget: 27,000 vehicles x 10,000
+    # candidates), with a floor of 500 candidates.
     PHASE1_BUDGET = 27_000 * 10_000
     effective_max_existing_search = min(max_existing_search, max(500, PHASE1_BUDGET // max(n_groups, 1)))
 
-    # Locations with charging_points > 0, in the order they were opened.
-    # Tracked incrementally instead of recomputing via np.nonzero(charging_points)
-    # every vehicle - that alone is an O(n_locations) scan per vehicle, i.e.
-    # O(n_vehicles * n_locations) overall regardless of any cap on the reuse
-    # search itself (see docstring; this is what made Stuttgart-scale runs
-    # intractable even after capping the search length). Seeded with
-    # whatever's already open (existing infra / prior scenario) so Phase 2
-    # below can still find them if they need to grow beyond what Phase 1
-    # alone would place there.
+    # Locations with charging_points > 0 in the order they were opened. Tracked incrementally: np.nonzero()
+    # per vehicle would be O(n_locations) each. Seeded with the existing locations so that Phase 2 can still
+    # find them.
     opened_list = list(existing_idx)
 
     capped = max_points_per_location is not None
@@ -984,62 +961,23 @@ def distribute_charging_events_per_vehicle(
 
         assigned = None
 
-        # Phase 1: real existing infrastructure / prior-scenario locations
-        # first, weighted by their installed point count (see
-        # distribute_charging_events()'s Phase 1 - same rationale).
-        #
-        # Vectorized across ALL of existing_idx at once per time window,
-        # instead of a Python-level "for cand in existing_idx" loop (one
-        # numpy comparison touching every candidate simultaneously, repeated
-        # only once per this vehicle's own distinct time windows - typically
-        # a handful - rather than once per candidate). For home/work,
-        # existing_idx is seeded from an earlier scenario year's real
-        # charging locations (see run_de.py's previous_scenario_dir), which
-        # for a big city's home_apartment/home_detached can already be tens
-        # of thousands of locations on its own (869,015/737,395 nationwide
-        # in the 2024 run) - a Python-level loop over all of them for every
-        # one of a later, higher-demand year's hundreds of thousands of
-        # vehicles is tens of billions of Python-level checks, confirmed to
-        # make Berlin's 2037 home_apartment placement run for hours even
-        # after vectorizing (~3-5 vehicles/sec, 12-20+ hours projected/
-        # confirmed for that one stage alone - existing_idx.size itself, not
-        # just the Python-level loop, was still the dominant cost).
-        #
-        # max_existing_search bounds this the same way Phase 2's
-        # max_reuse_candidates does below, but as a RANDOM subsample of
-        # existing_idx drawn fresh per vehicle, not a fixed truncation. A
-        # first attempt used a fixed cap (the highest-weight candidates) -
-        # reverted, since that made every OTHER existing location invisible
-        # to Phase 1 for the REST of the run, defeating the whole point of
-        # carrying real infrastructure forward across scenario years. A
-        # fresh random subsample per vehicle instead means every existing
-        # location keeps a fair (if not certain) chance of being checked by
-        # SOME vehicle over the course of the whole run - a probabilistic
-        # trade against Phase 1's own exhaustiveness, not a permanent
-        # exclusion.
+        # Phase 1: existing infrastructure / prior-scenario locations, weighted by installed point count (as
+        # in distribute_charging_events()). Vectorised over all candidates of a random subsample of
+        # existing_idx drawn fresh per vehicle: a fixed cap would hide every other existing location for the
+        # rest of the run. One numpy check per time window of the vehicle; a location fits if all windows have
+        # a free point.
         if existing_idx.size:
             if existing_idx.size > effective_max_existing_search:
                 search_positions = rng.choice(existing_idx.size, size=effective_max_existing_search, replace=False)
             else:
                 search_positions = np.arange(existing_idx.size)
-            # Tried combining ALL of a vehicle's windows into one fancy-index
-            # call here (a real home-charging vehicle has ~80 charging
-            # events/year, not the 1-4 a first synthetic benchmark assumed -
-            # confirmed via real SimBEV data) instead of looping the check
-            # once per window. Measured SLOWER, not faster (993ms/vehicle vs
-            # 470ms/vehicle at 30k existing candidates x 80 windows): building
-            # one huge (n_existing x combined_steps) temporary array in one
-            # shot costs more in allocation/memory-bandwidth than it saves in
-            # reduced call count. Reverted - the per-window loop below stays.
+            # Combining all windows of a vehicle into one fancy-index call is slower (large temporary array)
+            # than this per-window loop.
             fits_mask = np.ones(search_positions.size, dtype=bool)
             for s, e in windows:
                 if e > s:
-                    # existing_availability (a contiguous mirror of just
-                    # these rows - see above), indexed by this vehicle's own
-                    # random search_positions subsample, not the full
-                    # existing_idx range - avoids a scattered gather out of
-                    # the much bigger main array AND bounds the per-vehicle
-                    # cost regardless of how large existing_idx itself is.
+                    # Slice the contiguous mirror at the sampled positions: no scattered gather, and the cost
+                    # does not depend on the size of existing_idx.
                     in_use = existing_availability[search_positions, s:e].max(axis=1)
                     fits_mask &= in_use < charging_points[existing_idx[search_positions]]
             if fits_mask.any():
@@ -1050,24 +988,13 @@ def distribute_charging_events_per_vehicle(
                 assigned = (rng.choice(fit_idx, p=fit_weights / weight_sum)
                             if weight_sum > 0 else rng.choice(fit_idx))
 
-        # Phase 2: prefer any already-opened location that can fit every one
-        # of this vehicle's events without exceeding its current capacity
-        # anywhere - capped to the most recently opened `max_reuse_candidates`
-        # locations (see docstring: an unbounded scan doesn't finish for a
-        # big city). Vectorized the same way as Phase 1 above - one numpy
-        # check across the whole search_pool per time window, instead of a
-        # Python loop with an early break. search_pool is already bounded to
-        # max_reuse_candidates (~200), so this is a smaller win than Phase
-        # 1's fix (which had nothing bounding it), but the same pattern and
-        # still meaningfully cheaper at hundreds of thousands of vehicles.
+        # Phase 2: reuse one of the most recently opened max_reuse_candidates locations that fits all of this
+        # vehicle's windows; vectorised per window like Phase 1.
         if assigned is None:
             tail = opened_list[-max_reuse_candidates:] if len(opened_list) > max_reuse_candidates else opened_list
             search_pool = np.asarray(tail, dtype=np.int64)
             if search_pool.size:
-                # See Phase 1 above: combining all of a vehicle's windows
-                # into one fancy-index call was tried and measured slower,
-                # not faster (one big temporary array costs more than the
-                # reduced call count saves) - kept as the per-window loop.
+                # Per-window loop for the same reason as in Phase 1.
                 fits_mask = np.ones(search_pool.size, dtype=bool)
                 for s, e in windows:
                     if e > s:
@@ -1075,11 +1002,10 @@ def distribute_charging_events_per_vehicle(
                         fits_mask &= in_use < charging_points[search_pool]
                 first_fit = np.flatnonzero(fits_mask)
                 if first_fit.size:
-                    # First candidate in search_pool's own order that fits -
-                    # same "earliest match wins" semantics as the old
-                    # Python-loop-with-break version.
+                    # The first fit in search_pool's own order wins.
                     assigned = search_pool[first_fit[0]]
 
+        # Phase 3: draw a location by weight (below the limit if capped) and add the points needed.
         if assigned is None:
             if capped:
                 if capped_dirty:
@@ -1101,10 +1027,8 @@ def distribute_charging_events_per_vehicle(
             else:
                 assigned = rng.choice(n_locations, p=probabilities)
             was_unopened = charging_points[assigned] == 0
-            # How much capacity is missing to fit every window of this
-            # vehicle at the chosen location (usually 1, but a fallback pick
-            # can land on a location already partially used by other
-            # vehicles, needing more than +1 to cover the worst overlap).
+            # Points missing to fit every window of this vehicle at the chosen location (usually 1; a fallback
+            # pick may already be partly used by other vehicles).
             max_needed = 0
             for s, e in windows:
                 if e <= s:
@@ -1123,15 +1047,8 @@ def distribute_charging_events_per_vehicle(
             if was_unopened and charging_points[assigned] > 0:
                 opened_list.append(assigned)
 
-        # Same fix as distribute_charging_events(): Phase 1/2 above reuse an
-        # existing point without ever updating average_charging_capacity, so
-        # a real (e.g. BNetzA) site seeded with a low rated capacity keeps
-        # that value forever even after a vehicle needing far more power
-        # gets matched to it purely on slot availability. Use this vehicle's
-        # OWN highest-demand event, not the .mean() the Phase-3 branch above
-        # uses for its running average - a vehicle with a mix of low- and
-        # high-power sessions still needs the location to cover its peak.
-        # Never lowers the recorded capacity, only raises it.
+        # Reusing a point (Phase 1/2) leaves average_charging_capacity unchanged, so raise it to this
+        # vehicle's peak event power (not the mean used in Phase 3); never lower it.
         needed_capacity = capacity_arr[rows].max()
         if needed_capacity > average_charging_capacity[assigned]:
             average_charging_capacity[assigned] = needed_capacity
@@ -1141,12 +1058,7 @@ def distribute_charging_events_per_vehicle(
             if e > s:
                 availability[assigned, s:e] += 1
                 if pos is not None:
-                    # Keep the compact mirror (see above) in sync whenever
-                    # the chosen location happens to be one of existing_idx's
-                    # own - via Phase 1, Phase 2 (early on, before enough new
-                    # locations have opened, opened_list's tail is still
-                    # existing_idx entries), or even the fallback picking one
-                    # by chance through the normal weight_column draw.
+                    # Keep the compact mirror in sync when the chosen location is one of existing_idx's.
                     existing_availability[pos, s:e] += 1
         assigned_locations[rows] = assigned
 
@@ -1161,11 +1073,11 @@ def distribute_charging_events_per_vehicle(
 
     locations["charging_points"] = charging_points
     # Installed power = peak simultaneous nominal power of the placed events (see
-    # installed_capacity_from_peak); the running mean / bump rule in the loop is not used any more.
+    # installed_capacity_from_peak); the running mean in the loop is not used for the result.
     peak_power = peak_power_per_location(assigned_locations, event_start_arr,
                                          event_start_arr + np.maximum(event_time_arr, 1), capacity_arr, n_locations)
     average_charging_capacity = installed_capacity_from_peak(charging_points, seed_points, seed_capacity, peak_power)
-    locations["average_charging_capacity"] = np.rint(average_charging_capacity).astype(int)  # gerundet (früher abgeschnitten: 36,9 -> 36)
+    locations["average_charging_capacity"] = np.rint(average_charging_capacity).astype(int)  # rounded to int
     if capped and n_cap_fallbacks:
         utility.safe_print(f"WARNING: {label or 'distribute_charging_events_per_vehicle'}: {n_cap_fallbacks:,} vehicle(s) "
                            f"placed above max_points_per_location={max_points_per_location} (every location already at the limit)")
@@ -1177,6 +1089,7 @@ def distribute_charging_events_per_vehicle(
     if return_mask:
         return locations, events, availability
     return locations, events
+
 
 def distribute_charging_events_household_capped(
     locations: gpd.GeoDataFrame,
@@ -1192,40 +1105,65 @@ def distribute_charging_events_household_capped(
     max_points_per_address: int = None,
     return_overflow: bool = False,
 ):
-    """
-    Simplified home_detached placement - no time-window/availability
-    checking at all, unlike distribute_charging_events_per_vehicle.
+    """Place home_detached vehicles on addresses without time-window checks, capped by household count.
 
-    Why this is safe to skip here (but not for home_apartment): a real
-    detached-house address has at most 1-2 households (confirmed against
-    infas_home_detached_de.gpkg's own household_column - individual geocoded
-    addresses, not aggregated areas), and each EV there gets its own
-    dedicated wallbox - there's no genuine time-sharing question the way a
-    multi-household apartment building's shared infrastructure has. So
-    instead of the expensive per-vehicle, per-window Phase 1 (existing
-    infrastructure) / Phase 2 (reuse search) scan that dominates
-    home_apartment's cost (confirmed: Berlin's 2037 home_apartment took
-    ~24h for that reason alone), each vehicle just draws a candidate
-    weighted by weight_column, restricted to candidates that haven't yet
-    reached their OWN real household count - so a single address never
-    silently accumulates more charging points than it has households (the
-    modeling gap this replaces: household_column previously only weighted
-    the draw probability, with no cap on how many vehicles could land on
-    one address). Only once EVERY candidate is already at its own cap does
-    a vehicle's draw fall back to the uncapped weighted distribution -
-    better to slightly over-assign one address than leave a vehicle
-    unplaced (mirrors distribute_charging_events_per_vehicle's own
-    existing-infra-then-fallback pattern, just without the time dimension).
+    Unlike distribute_charging_events_per_vehicle there is no availability matrix. A detached-house
+    address has 1-2 households and every EV gets its own wallbox, so there is no time sharing to model
+    (that is needed for home_apartment only). Each vehicle draws one address weighted by weight_column,
+    restricted to addresses that have not reached their own household count in this scenario year. If
+    every address is full, the draw falls back to the uncapped weights (slightly over-assigning an
+    address is better than leaving a vehicle unplaced).
 
-    max_points_per_address (None = legacy behaviour above): hard upper limit of
-    charging points per address (a one-/two-family house: 1-2 households).
-    Addresses are filled in tiers - first every address up to 1 point, then up
-    to 2, ... up to the limit. A vehicle that finds no address below the limit
-    is NOT placed here: its events are returned separately as `overflow_events`
-    (return_overflow must be True) so the caller can place them elsewhere
-    (use_case.home(): on the Gemeinde's multi-family buildings). The installed
-    power of an address is then the peak simultaneous nominal power of its
-    events, like in distribute_charging_events_per_vehicle.
+    Phase 1 prefers addresses with a real, still unclaimed wallbox carried forward from an earlier
+    scenario year (existing_points_column), weighted by the number of unclaimed wallboxes.
+
+    Tier mode (max_points_per_address given): addresses are filled in tiers, first all up to 1 point,
+    then up to 2, ... up to the limit. A vehicle for which no address is below the limit is not placed;
+    its events are returned separately as overflow_events so that the caller can place them elsewhere
+    (use_case.home(): on multi-family buildings). The installed power of an address is then the peak
+    simultaneous nominal power of its events.
+
+    Parameters
+    ----------
+    locations : geopandas.GeoDataFrame
+        Candidate addresses (index moved into a column, then re-created as 0..n-1 + location_id_start).
+    events : pandas.DataFrame
+        Events with station_charging_capacity (kW), event_start, event_time (time steps of 15 min)
+        and `vehicle_column`.
+    weight_column : str
+        Column of `locations` with the draw weight (NaN counts as 0).
+    vehicle_column : str
+        Column identifying the vehicle; one address is chosen per distinct value.
+    household_column : str, optional
+        Column with the household count per address (cap per address, at least 1; NaN = 1). None means a
+        cap of one charging point per address.
+    rng : numpy.random.Generator
+        Random generator (required).
+    location_id_start : int, default 0
+        Offset added to the location index and to assigned_location.
+    existing_points_column : str, optional
+        Column with real, already installed wallboxes per address; only used to bias Phase 1, never
+        counted into charging_points.
+    existing_capacity_column : str, optional
+        Unused.
+    label : str, optional
+        Name used in progress messages.
+    max_points_per_address : int, optional
+        Hard upper limit of charging points per address (tier mode); requires return_overflow=True.
+    return_overflow : bool, default False
+        Return the events of unplaced vehicles as a third value (required in tier mode).
+
+    Returns
+    -------
+    locations : geopandas.GeoDataFrame
+        Locations with charging_points (counting only this year's vehicles) and
+        average_charging_capacity (kW per point, int).
+    events : pandas.DataFrame
+        Placed events with assigned_location (float; NaN only if there is no candidate and not in tier
+        mode).
+    overflow_events : pandas.DataFrame
+        Only in tier mode: events of vehicles that found no address below the limit (without the
+        assigned_location column).
     """
     n_locations = len(locations)
     n_events = len(events)
@@ -1244,31 +1182,18 @@ def distribute_charging_events_household_capped(
         return locations, events
 
     weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
-    # Never below 1: a candidate with an unknown/zero household count should
-    # still be able to host at least one vehicle rather than being
-    # permanently excluded from the capped pool below.
-    # No household column (the published candidate files only carry a weight): one
+    # Cap per address: at least 1, so that a candidate with an unknown or zero household count can still host
+    # one vehicle. Without a household column (the published candidate files only carry a weight): one
     # charging point per address and year.
     household_cap = (np.ones(n_locations, dtype=np.int64) if household_column is None
                      else np.maximum(locations[household_column].fillna(1).to_numpy().astype(np.int64), 1))
     locations = locations.reset_index().copy()
 
-    # existing_points: real, already-installed wallboxes carried forward
-    # from an earlier scenario year (see run_de.py's existing_cols comment) -
-    # used ONLY to bias which address THIS year's vehicles land on (Phase 1
-    # below), never folded into charging_points/has_room directly. Doing
-    # that used to make an already-fully-assigned address permanently
-    # ineligible (has_room = charging_points < household_cap, with
-    # charging_points pre-seeded at the cap) for every vehicle THIS year
-    # regardless of demand - confirmed responsible for 40% of home_detached's
-    # real 2024 addresses getting dropped by 2037, since a full address could
-    # then only ever be reassigned via the "every candidate is full" global
-    # fallback below, not through its own genuine demand. charging_points
-    # itself now always starts at 0 and counts only THIS year's own
-    # assignments, so household_cap is enforced per scenario year (an
-    # address never gets more simultaneous wallboxes than it has
-    # households), while Phase 1 makes it likely - not just possible - that
-    # an address with a real existing wallbox gets THIS year's vehicle too.
+    # existing_points: real wallboxes carried forward from an earlier scenario year. Used only to bias which
+    # address this year's vehicles land on (Phase 1), never folded into charging_points/has_room: pre-seeding
+    # charging_points at the cap would make a full address ineligible for every vehicle this year and cost
+    # real addresses their place. charging_points thus starts at 0 and counts only this year's assignments, so
+    # household_cap holds per scenario year.
     if existing_points_column and existing_points_column in locations.columns:
         existing_points = locations[existing_points_column].fillna(0).to_numpy().astype(np.int64)
     else:
@@ -1279,9 +1204,7 @@ def distribute_charging_events_household_capped(
     capacity_arr = events["station_charging_capacity"].to_numpy()
     vehicle_groups = events.groupby(vehicle_column, sort=False).indices
     n_groups = len(vehicle_groups)
-    # See distribute_charging_events_per_vehicle's own comment on this same
-    # pattern - cut from ~200 to ~8 prints per call to reduce total console
-    # I/O volume across a full nationwide run.
+    # Few progress prints (~8 per call), see distribute_charging_events_per_vehicle.
     progress_step = max(1, n_groups // 8)
 
     assigned_locations = np.full(n_events, np.nan)
@@ -1289,15 +1212,13 @@ def distribute_charging_events_household_capped(
         household_cap = np.ones(n_locations, dtype=np.int64)  # current tier: 1, then 2, ... max_points_per_address
         tier = 1
     has_room = charging_points < household_cap
-    # How many of an address's real existing wallboxes are still unclaimed
-    # by one of THIS year's vehicles - decremented as Phase 1 below assigns
-    # them, so a 2-wallbox address doesn't have its second slot handed to
-    # the same vehicle twice, and so it stops being preferred once genuinely
-    # full for the year.
+    # Real existing wallboxes per address not yet claimed by one of this year's vehicles. Decremented in Phase
+    # 1 so that a slot is not handed out twice and a full address stops being preferred.
     existing_unclaimed = existing_points.copy()
     existing_idx = np.nonzero(existing_points)[0]
 
     def _progress(g_idx):
+        """Print a progress line for vehicle group g_idx (about 8 per call)."""
         if g_idx % progress_step == 0 or g_idx == n_groups - 1:
             percent = (g_idx + 1) / n_groups * 100
             utility.safe_print(
@@ -1308,11 +1229,8 @@ def distribute_charging_events_household_capped(
     for g_idx, rows in enumerate(vehicle_groups.values()):
         assigned = None
 
-        # Phase 1: prefer an address with a real, not-yet-claimed-this-year
-        # wallbox over drawing among all candidates uniformly by weight -
-        # the whole point of carrying existing_points forward is that this
-        # address most likely still has an EV owner, not that it's merely
-        # allowed to get one again.
+        # Phase 1: prefer an address with a real, unclaimed existing wallbox and room, weighted by the number
+        # of unclaimed wallboxes.
         if existing_idx.size:
             free_mask = (existing_unclaimed[existing_idx] > 0) & has_room[existing_idx]
             if free_mask.any():
@@ -1339,9 +1257,8 @@ def distribute_charging_events_household_capped(
                 probabilities = (pool_weights / weight_sum if weight_sum > 0
                                   else has_room.astype(np.float64) / has_room.sum())
             else:
-                # Every candidate is already at its own household cap this
-                # year - ignore the cap for this vehicle rather than leaving
-                # it unplaced.
+                # Every candidate is at its household cap this year: ignore the cap for this vehicle rather
+                # than leaving it unplaced.
                 weight_sum = weights.sum()
                 probabilities = weights / weight_sum if weight_sum > 0 else np.full(n_locations, 1.0 / n_locations)
             assigned = int(rng.choice(n_locations, p=probabilities))
@@ -1368,7 +1285,7 @@ def distribute_charging_events_household_capped(
         average_charging_capacity = np.where(charging_points > 0, peak_power / np.maximum(charging_points, 1), 0.0)
 
     locations["charging_points"] = charging_points
-    locations["average_charging_capacity"] = np.rint(average_charging_capacity).astype(int)  # gerundet (früher abgeschnitten: 36,9 -> 36)
+    locations["average_charging_capacity"] = np.rint(average_charging_capacity).astype(int)  # rounded to int
 
     events = events.copy()
     events["assigned_location"] = assigned_locations + location_id_start
@@ -1391,10 +1308,41 @@ def distribute_charging_events_fill_existing_only(
     additional_street_input: bool = False,
     location_id_start: int = 0
 ):
-    """
-    Distributes charging events to existing locations with available charging points.
-    Does not add new charging points. If all charging points are filled, no further charging events are assigned.
-    Allows rescheduling events by up to `max_shift_steps` time steps if no immediate availability is found.
+    """Assign events to the first existing location with a free charging point; never opens new points.
+
+    Events that find no free point are left unassigned (NaN). If max_shift_steps > 0, an event that does
+    not fit is retried with its start shifted by up to max_shift_steps time steps; the duration shrinks by
+    the shift but not below the time needed at station power, nor above the original duration.
+
+    Parameters
+    ----------
+    locations : geopandas.GeoDataFrame
+        Existing locations with a charging_points column (index moved into a column, then re-created as
+        0..n-1 + location_id_start).
+    events : pandas.DataFrame
+        Events with a RangeIndex and event_start, event_time (time steps of 15 min), energy (kWh) and
+        station_charging_capacity (kW). event_start and event_time of shifted events are modified in place.
+    weight_column : str
+        Only used to compute draw probabilities, which this variant does not use.
+    simulation_steps : int
+        Events ending after this time step are not assigned.
+    max_shift_steps : int, default 0
+        Maximum start shift in time steps.
+    rng : numpy.random.Generator
+        Unused.
+    availability_mask : numpy.ndarray
+        Current occupancy matrix (n_locations, time steps); copied, the caller's array is not changed.
+    additional_street_input : bool, default False
+        If True, the passed mask is replaced by an all-zero (n_locations, 2000) matrix.
+    location_id_start : int, default 0
+        Offset added to the location index and to assigned_location.
+
+    Returns
+    -------
+    locations : geopandas.GeoDataFrame
+        Locations with charging_points cast to int; index offset by location_id_start.
+    events : pandas.DataFrame
+        Copy of the events with assigned_location (float, NaN if unplaced).
     """
     if additional_street_input:
         availability_mask = np.zeros((len(locations), 2000))
@@ -1402,18 +1350,8 @@ def distribute_charging_events_fill_existing_only(
     n_locations = len(locations)
     n_events = len(events)
 
-    # Normalize weights
-    # NaN in the weight column (e.g. a merged candidate source with some
-    # rows missing a computed area) would otherwise poison the whole
-    # probabilities array and crash rng.choice - treat it as zero weight
-    # (never picked) instead. If EVERY candidate ends up zero-weight (e.g. a
-    # small Gemeinde where this weight column is entirely missing/zero), fall
-    # back to uniform probabilities instead of dividing by a zero sum, which
-    # would make every entry NaN and crash rng.choice just the same.
-    # astype(float64): pd.concat with an empty, object-dtype sibling frame
-    # (e.g. a use case's other candidate layer being empty for this Gemeinde)
-    # silently upcasts an otherwise-numeric weight column to object dtype -
-    # rng.choice then fails to cast the resulting probabilities to float64.
+    # Normalise the weights. NaN counts as zero weight; if all weights are zero, fall back to uniform
+    # probabilities. (The probabilities are not used further in this variant.)
     weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
     weights_sum = weights.sum()
     if weights_sum > 0:
@@ -1421,13 +1359,11 @@ def distribute_charging_events_fill_existing_only(
     else:
         probabilities = np.full(n_locations, 1.0 / n_locations)
 
-    # Initial setup
     locations = locations.reset_index().copy()
-    # locations = locations.copy()
     locations["charging_points"] = locations["charging_points"].astype(int)  # Ensure the column is integer
     assigned_locations = np.full(n_events, np.nan)
 
-    # Availability matrix: rows=locations, cols=timesteps
+    # Availability matrix: rows = locations, columns = time steps.
     availability = availability_mask.copy()
 
     counter_redistributed_events = 0
@@ -1441,7 +1377,8 @@ def distribute_charging_events_fill_existing_only(
         for shift in range(0, max_shift_steps + 1):
             start = original_start + shift
 
-            # Berechne neue Dauer je nach verbleibender Zeit
+            # Duration after the shift: shortened by the shift, but not below the time needed at station power
+            # (capped at the original duration).
             if base_duration - shift < energy / capacity * 4:
                 duration = min(math.ceil(energy / capacity * 4), base_duration)
             else:
@@ -1463,23 +1400,42 @@ def distribute_charging_events_fill_existing_only(
         if assigned is not None:
             availability[assigned, start:end] += 1
             assigned_locations[idx] = locations.index[assigned]
-        # else: Event bleibt unzugewiesen
+        # otherwise the event stays unassigned (NaN)
 
-
-
-
-    # Mark locations with assigned events
+    # Write the result.
     events = events.copy()
 
     events["assigned_location"] = assigned_locations + location_id_start
 
     locations.index = locations.index + location_id_start
 
-    #return assigned_locations, events
     return locations, events
 
-# used in preprocessing only
+
 def poi_cluster(poi_data, max_radius, max_weight, increment):
+    """Greedily cluster POIs into circles of limited radius and weight (preprocessing only).
+
+    Starting from the first remaining point, the circle radius grows by `increment` until it reaches
+    max_radius or the summed weight of the POIs inside exceeds max_weight. All POIs inside the last
+    evaluated circle form one cluster and are removed; this repeats until no POIs are left.
+
+    Parameters
+    ----------
+    poi_data : geopandas.GeoDataFrame
+        POIs with the geometry in the first column and a numeric "weight" column (CRS in metres).
+    max_radius : float
+        Largest cluster radius, metres.
+    max_weight : float
+        Weight at which the circle stops growing.
+    increment : float
+        Radius step, metres.
+
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        One row per cluster (EPSG:3035) with columns geometry (centre = first point), potential (summed
+        weight) and radius (metres).
+    """
     coords = []
     weights = []
     areas = []

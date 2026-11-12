@@ -1,39 +1,17 @@
-"""Chunked/checkpointed alternative to restructure_output.py's DE-wide
-consolidation - same target-format output, reuses restructure_output.py's
-own process_gemeinde() (domain logic untouched), but a fundamentally
-different PROCESS architecture.
+"""Chunked, checkpointed consolidation of run_de.py results into the normalized output tables.
 
-Why this exists: restructure_output.py's full nationwide 2037 consolidation
-has crashed 4 times (2026-09-17 to 2026-09-19), each at a different,
-non-reproducible Gemeinde, with no OS-level explanation (no reboot, no
-resource-exhaustion event, no WER report for 3 of the 4 crashes). The one
-crash that DID leave a trace was a genuine STATUS_ACCESS_VIOLATION inside
-python313.dll. That process runs ALL 10,747 Gemeinden through ONE long-lived
-interpreter, with one Arrow-backed ParquetWriter and one ever-growing
-profile_registry dict held for the entire multi-hour run.
+Alternative driver for restructure_output.py's nationwide consolidation. The per-Gemeinde domain logic is
+reused unchanged (ro.process_gemeinde) and the output format is identical; only the process architecture
+differs. The original driver runs all Gemeinden in one long-lived interpreter with a single Arrow-backed
+ParquetWriter and one ever-growing profile_registry, and long runs of it crashed at non-reproducible places
+(including an access violation inside the Python DLL), consistent with long-running-process memory problems
+in pyarrow.
 
-restructure_output.py's OWN process_gemeinde() docstring already documents a
-related, previously-diagnosed failure mode: pandas' Arrow-backed string
-dtype raising spurious ArrowMemoryError/ArrowException "partway through a
-long consolidation run... looks like Arrow memory-pool fragmentation after
-hundreds of prior Gemeinden in the same process, not anything about the
-failing Gemeinde's own data - a standalone rerun of the same file always
-succeeds." That is an already-confirmed precedent for a LONG-RUNNING-PROCESS-
-DEPENDENT corruption mechanism (pyarrow's C++ memory pool), not hardware -
-this script is built on the working assumption that the harder, unexplained
-crashes are the same class of problem, just manifesting differently (as a
-hard access violation instead of a catchable ArrowException).
-
-Architecture: Gemeinden are processed in small, fixed-size batches, each one
-in its OWN short-lived subprocess (fresh interpreter, fresh Arrow memory
-pool, fresh everything - torn down completely when the batch finishes). No
-single process ever accumulates more than one batch's worth of pandas/Arrow
-activity before being replaced. A crash in one batch only loses that one
-batch's work (retried a bounded number of times before giving up loudly),
-never the whole multi-hour run. The three small pieces of state that must
-survive across batches (profile_registry, running id offsets, the location
-registry) are checkpointed to disk between batches instead of kept as
-in-process globals for the whole run.
+Here the Gemeinden (sorted by AGS) are processed in fixed-size batches, each in its own short-lived
+subprocess (--worker). A failed batch is retried up to MAX_BATCH_RETRIES times and only loses that batch.
+The state that must survive between batches (running id offsets, profile_registry, location registry) is
+checkpointed to disk. After the last batch, the per-batch shards are merged into the final files by
+run_orchestrator(). Re-running the same command resumes at the first batch without a .done marker.
 
 Usage (same required args as restructure_output.py, plus --batch_size):
     python restructure_output_chunked.py --result_dir results/_DE_2037_merged \\
@@ -64,41 +42,49 @@ import restructure_output as ro
 import utility
 import vehicle_input as vi
 
-MAX_BATCH_RETRIES = 6
+MAX_BATCH_RETRIES = 6  # attempts per batch before the orchestrator gives up
 
-
-# --------------------------------------------------------------------------
-# Small on-disk checkpoints - all tiny (profile_registry is bounded by the
-# SimBEV pool's fixed size, ~7,200 profiles x 7 RegioStaR7 types x ~9 car
-# type prefixes, so at most a few hundred thousand rows nationwide - a
-# sub-second parquet write/read regardless of how many Gemeinden have been
-# processed so far, unlike the vehicle/event tables which scale with demand).
-# --------------------------------------------------------------------------
 
 def _atomic_write_text(path: pathlib.Path, text: str) -> None:
-    """Write via a temp file in the same directory, then replace in one step."""
+    """Write text to path via a temp file in the same directory, then replace in one step."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
     utility.replace_with_retry(tmp, path)
 
 
 def _state_paths(checkpoint_dir: pathlib.Path, batch_index: int):
+    """Return the (offsets.json, profile_registry.parquet) snapshot paths of a batch."""
     stem = f"state_{batch_index:05d}"
     return checkpoint_dir / f"{stem}_offsets.json", checkpoint_dir / f"{stem}_profile_registry.parquet"
 
 
 def _load_state(checkpoint_dir: pathlib.Path, before_batch: int):
-    """The state a batch starts from: the state saved AFTER batch before_batch-1.
+    """Load the state a batch starts from, i.e. the snapshot saved after batch before_batch - 1.
 
-    One state snapshot per batch (state_<NNNNN>_*) instead of one mutable
-    "latest" file: a retry of batch i must always start from the snapshot of
-    batch i-1, whatever happened in the previous attempt. With a single
-    "latest" state a crash after _save_state() but before the .done marker left
-    the already-advanced state on disk; the retry then found batch i's new
-    profiles registered as "already written", skipped their ev_pool/ev_event
-    rows and overwrote the complete shards with incomplete ones - invisible to
-    every later check. Pass len(batches) to get the final state after the last
-    batch.
+    There is one snapshot per batch (state_<NNNNN>_*) instead of one mutable "latest" file, so a retry of
+    batch i always starts from the snapshot of batch i-1, whatever the failed attempt did. With a single
+    "latest" file, a crash between _save_state() and the .done marker would leave the advanced state on
+    disk; the retry would then treat batch i's new profiles as already written and produce incomplete shards.
+
+    Parameters
+    ----------
+    checkpoint_dir : pathlib.Path
+        Checkpoint directory.
+    before_batch : int
+        Index of the batch to be started; len(batches) gives the final state after the last batch.
+
+    Returns
+    -------
+    tuple
+        (offsets, profile_registry): offsets is a dict of running id counters (keys "ev", "event",
+        "mapping_muni", "mapping_event_loc", "location"); profile_registry maps source_file to
+        {"ev_id", "event_id_start"}. For before_batch <= 0 both are empty/zero.
+
+    Raises
+    ------
+    RuntimeError
+        If the snapshot (and the legacy offsets.json) is missing; starting from zero offsets would silently
+        corrupt ids.
     """
     if before_batch <= 0:
         return {"ev": 0, "event": 0, "mapping_muni": 0, "mapping_event_loc": 0, "location": 0}, {}
@@ -108,7 +94,7 @@ def _load_state(checkpoint_dir: pathlib.Path, before_batch: int):
         if not legacy_offsets.is_file():
             raise RuntimeError(f"missing checkpoint state {offsets_path.name} for the start of batch {before_batch} "
                                f"- refusing to start from zero offsets")
-        # checkpoint dir written by the previous (single "latest" state) version - resume as before
+        # Checkpoint directory from the older single-"latest"-state layout: fall back to its files.
         print(f"WARNING: no versioned state for batch {before_batch - 1}, using legacy offsets.json", flush=True)
         offsets_path, registry_path = legacy_offsets, checkpoint_dir / "profile_registry.parquet"
     offsets = json.loads(offsets_path.read_text())
@@ -124,7 +110,11 @@ def _load_state(checkpoint_dir: pathlib.Path, before_batch: int):
 
 
 def _save_state(checkpoint_dir: pathlib.Path, offsets: dict, profile_registry: dict, batch_index: int):
-    """Snapshot of the state after batch_index (atomic writes, see _load_state)."""
+    """Write the state snapshot after batch_index (atomic writes, see _load_state).
+
+    The profile registry goes first and the offsets file last, so that an existing offsets file marks a
+    complete snapshot.
+    """
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     offsets_path, registry_path = _state_paths(checkpoint_dir, batch_index)
     if profile_registry:
@@ -135,7 +125,6 @@ def _save_state(checkpoint_dir: pathlib.Path, offsets: dict, profile_registry: d
         tmp = registry_path.with_name(registry_path.name + ".tmp")
         df.to_parquet(tmp, engine="pyarrow", index=False)
         utility.replace_with_retry(tmp, registry_path)
-    # offsets last: its existence marks the snapshot as complete
     _atomic_write_text(offsets_path, json.dumps(offsets))
 
 
@@ -149,10 +138,12 @@ def _drop_state(checkpoint_dir: pathlib.Path, batch_index: int) -> None:
 
 
 def _batch_done_marker(checkpoint_dir: pathlib.Path, batch_index: int) -> pathlib.Path:
+    """Return the path of the marker file written when a batch has completed."""
     return checkpoint_dir / f"batch_{batch_index:05d}.done"
 
 
 def _batch_shard_paths(checkpoint_dir: pathlib.Path, batch_index: int) -> dict:
+    """Return the shard file path of each output table of a batch, keyed by table name."""
     stem = f"batch_{batch_index:05d}"
     return {
         "ev_pool": checkpoint_dir / f"{stem}_ev_pool.parquet",
@@ -163,12 +154,28 @@ def _batch_shard_paths(checkpoint_dir: pathlib.Path, batch_index: int) -> dict:
     }
 
 
-# --------------------------------------------------------------------------
-# Worker: processes exactly one batch of Gemeinden, in its own subprocess,
-# then exits. Never called with more than --batch_size Gemeinden.
-# --------------------------------------------------------------------------
-
 def run_worker(args):
+    """Process one batch of Gemeinden in this process and write its shards, state and done marker.
+
+    Runs as the --worker subprocess started by run_orchestrator(). It loads the batch's AGS list from
+    batches.json and the state snapshot of the previous batch, calls ro.process_gemeinde() for every
+    Gemeinde that has a vehicle-profile file, writes one Parquet shard per output table
+    (ev_pool, mapping_muni, location, event, mapping_event_loc), saves the location registry and the new state
+    snapshot, writes the .done marker and removes the previous snapshot.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line with checkpoint_dir, batch_index, location_registry_path, vehicle_input_file,
+        result_dir and eta_cp.
+
+    Notes
+    -----
+    An exception is deliberately not caught per Gemeinde: process_gemeinde() updates the shared offsets and
+    profile_registry before it has built all rows, so continuing after a failure could leave "ghost"
+    profiles without event rows, silently reused by later Gemeinden. The crash makes the batch exit with a
+    non-zero code and the orchestrator retries it in a fresh process from the previous snapshot.
+    """
     checkpoint_dir = pathlib.Path(args.checkpoint_dir)
     batches = json.loads((checkpoint_dir / "batches.json").read_text())
     ags_list = batches[args.batch_index]
@@ -194,28 +201,6 @@ def run_worker(args):
         if rs7_code is None:
             print(f"WARNING: no RegioStaR7 code for AGS {ags}, skipping", flush=True)
             continue
-        # No per-Gemeinde try/except here (there used to be one, warning and
-        # `continue`-ing past a failed Gemeinde): process_gemeinde() mutates
-        # `offsets` and `profile_registry` - both shared, in-place, across
-        # the whole batch - well before it finishes building this Gemeinde's
-        # rows, so a failure partway through leaves a profile_registry entry
-        # with a real event_id_start but no matching event rows ever written
-        # (a "ghost" profile silently reused, with wrong/missing data, by
-        # every later Gemeinde nationwide that happens to draw the same
-        # SimBEV file). Confirmed in production: batches 21 and 103 each hit
-        # a transient corruption (bit-flip-style ValueError/UnicodeDecode-
-        # Error/ArrowException) on their first affected Gemeinde, then
-        # silently dropped EVERY SUBSEQUENT Gemeinde in that batch the same
-        # way (53/60 and 43/60 respectively) while still exiting 0 and
-        # getting checkpointed as done - invisible until checked for
-        # explicitly. Letting the exception propagate instead crashes this
-        # worker subprocess (non-zero exit), which the orchestrator already
-        # retries up to MAX_BATCH_RETRIES times in a fresh subprocess with
-        # no carried-over corruption - the same mechanism that has already
-        # recovered batches 18, 22, 100 and (partially) 103 cleanly this
-        # session. A batch that fails all retries surfaces loudly via
-        # run_orchestrator's RuntimeError instead of silently shipping a
-        # batch missing most of its Gemeinden.
         (ev_pool_rows, mapping_muni_rows, location_rows,
          ev_event_rows, mapping_event_loc_rows) = ro.process_gemeinde(
             ags, gemeinden_dir / ags, vp_path, rs7_code, offsets, registry, profile_registry, args.eta_cp
@@ -262,23 +247,27 @@ def run_worker(args):
     registry.save()
     _save_state(checkpoint_dir, offsets, profile_registry, args.batch_index)
     _atomic_write_text(_batch_done_marker(checkpoint_dir, args.batch_index), datetime.datetime.now().isoformat())
-    # The previous snapshot was only needed to (re)start THIS batch.
+    # The previous snapshot was only needed to (re)start this batch.
     _drop_state(checkpoint_dir, args.batch_index - 1)
     print(f"--- batch {args.batch_index} done ({len(ags_list)} Gemeinden, "
           f"offsets={offsets}) ---", flush=True)
 
 
-# --------------------------------------------------------------------------
-# Orchestrator: splits ags_list into batches, launches one fresh subprocess
-# per batch (sequentially - id assignment must stay in strict AGS order),
-# retries a crashed batch a bounded number of times, then merges all shards.
-# --------------------------------------------------------------------------
-
 def _stream_merge_parquet(shard_files: list, out_path: pathlib.Path, encoding: dict = None):
-    """Copies each shard's row groups straight through to one output file,
-    never materializing more than one row group in memory at a time - unlike
-    a pd.concat of everything, this stays cheap regardless of how many
-    shards or how large the final file is."""
+    """Concatenate Parquet shards into one file, one record batch in memory at a time.
+
+    Unlike pd.concat of all shards, memory use does not depend on the number or size of the shards. Empty
+    shards are skipped; if all are empty, an empty file with the schema of the first shard is written.
+
+    Parameters
+    ----------
+    shard_files : list of pathlib.Path
+        Shards in output order; all must have the same schema. Must not be empty.
+    out_path : pathlib.Path
+        Output Parquet file.
+    encoding : dict, optional
+        Extra keyword arguments for pq.ParquetWriter / pq.write_table (e.g. ro.EV_EVENT_ENCODING).
+    """
     encoding = encoding or {}
     writer = None
     try:
@@ -294,13 +283,37 @@ def _stream_merge_parquet(shard_files: list, out_path: pathlib.Path, encoding: d
         if writer is not None:
             writer.close()
     if writer is None:
-        # No shard had any rows - still produce an empty, correctly-schema'd
-        # file rather than none at all, using the first shard's (empty) schema.
+        # No shard has rows: still write an empty file with the right schema.
         pf = pq.ParquetFile(shard_files[0])
         pq.write_table(pf.read(), out_path, **encoding)
 
 
 def run_orchestrator(args):
+    """Run all batches in worker subprocesses, then merge the shards into the final output.
+
+    Gemeinden are the sub-directories of <result_dir>/gemeinden, sorted by AGS and split into batches of
+    args.batch_size (the split is stored in batches.json). Batches run strictly sequentially because the
+    global ids depend on the AGS order; batches with a .done marker are skipped, so a re-run resumes. Each
+    failed batch is retried up to MAX_BATCH_RETRIES times.
+
+    The merge writes ev_event, ev_mapping_event_location, ev_pool, ev_mapping_ev_municipality,
+    ev_charging_location (duplicate location_ids are merged: charging_points summed, capacity maximum),
+    ev_count_municipality, metadata_geolis_run.json and, if available, metadata_simbev_run.json into
+    args.out_dir.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line (result_dir, out_dir, checkpoint_dir, batch_size, limit, vehicle_input_file,
+        location_registry_path, config_file, eta_cp, drop_candidate_uid).
+
+    Raises
+    ------
+    RuntimeError
+        If a batch fails MAX_BATCH_RETRIES times in a row.
+    FileNotFoundError
+        If config_file does not exist (the run metadata would be incomplete).
+    """
     result_dir = pathlib.Path(args.result_dir)
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -317,10 +330,8 @@ def run_orchestrator(args):
     if not batches_path.is_file():
         batches_path.write_text(json.dumps(batches))
     else:
-        # Resuming a previous run of this orchestrator - trust the ALREADY
-        # persisted batch split (which any already-.done batches' shards are
-        # keyed against) rather than silently re-splitting with possibly
-        # different boundaries if the raw Gemeinde count changed underneath.
+        # Resuming: keep the stored batch split, which the shards of finished batches belong to, even if
+        # the number of Gemeinden has changed since.
         batches = json.loads(batches_path.read_text())
 
     print(f"--- {len(ags_list)} Gemeinden in {len(batches)} batches of up to {args.batch_size} ---", flush=True)
@@ -366,12 +377,8 @@ def run_orchestrator(args):
     _stream_merge_parquet(shard_lists["mapping_event_loc"], out_dir / "ev_mapping_event_location.parquet", ro.MAPPING_EVENT_LOC_ENCODING)
 
     ev_pool_all = pd.concat([pd.read_parquet(p) for p in shard_lists["ev_pool"]], ignore_index=True)
-    # A profile can appear as a "new" ev_pool row in more than one batch's
-    # shard only if something upstream is already broken (profile_registry
-    # is checkpointed between EVERY batch specifically to prevent this) -
-    # deduplicated defensively rather than trusted blindly, since silently
-    # writing the same ev_id twice into ev_pool would be a correctness bug,
-    # not just a cosmetic one.
+    # A profile can only be a new ev_pool row in several batches if the checkpointed profile_registry
+    # failed; deduplicate defensively, since a repeated ev_id would make ev_pool wrong.
     ev_pool_all = ev_pool_all.drop_duplicates("ev_id", keep="first").reset_index(drop=True)
     pq.write_table(pa.Table.from_pandas(ev_pool_all, preserve_index=False), out_dir / "ev_pool.parquet",
                     use_dictionary=["rs7_id", "type"], column_encoding={"ev_id": "DELTA_BINARY_PACKED"}, version="2.6")
@@ -451,6 +458,7 @@ def run_orchestrator(args):
 
 
 def main():
+    """Parse the command line and run either the worker (--worker) or the orchestrator."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)
     parser.add_argument("--vehicle_input_file", default="scenario/input_vehicles_2024.xlsx")
@@ -466,9 +474,8 @@ def main():
     parser.add_argument("--checkpoint_dir", default=None,
                          help="defaults to <out_dir>_chunks - holds per-batch shards and resume state, "
                               "safe to delete only after a full successful run")
-    # --worker/--batch_index/--eta_cp: internal, used by the orchestrator to
-    # relaunch this same script as a one-batch worker subprocess - not meant
-    # to be passed by hand.
+    # --worker/--batch_index/--eta_cp are internal: the orchestrator uses them to start this script as a
+    # one-batch worker subprocess.
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--batch_index", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--eta_cp", type=float, default=None, help=argparse.SUPPRESS)
