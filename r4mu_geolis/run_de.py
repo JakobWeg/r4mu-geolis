@@ -369,7 +369,6 @@ def _base_uc_dict(config: dict, ags: str, charging_events: pd.DataFrame, gemeind
         "use_case_multi_use": config["use_case_multi_use"],
         "flexibility_multi_use": config["flexibility_multi_use"],
         "share_office_parking": config["share_office_parking"],
-        "additional_public_input": False,
         "save_csv": False,
         "save_gpkg": False,
     }

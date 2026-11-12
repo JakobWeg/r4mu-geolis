@@ -492,6 +492,218 @@ def installed_capacity_from_peak(charging_points, seed_points, seed_capacity, pe
     installed = np.maximum(seed_points * seed_capacity, peak_power)
     return np.where(charging_points > 0, installed / np.maximum(charging_points, 1), 0.0)
 
+def _empty_candidates_result(locations: gpd.GeoDataFrame, events: pd.DataFrame, location_id_start: int):
+    """Return the result of a placement run without any candidate location.
+
+    ``locations`` get empty ``charging_points`` / ``average_charging_capacity`` columns, ``events`` a
+    ``assigned_location`` column that is NaN everywhere (nothing can be placed).
+    """
+    locations = locations.reset_index().copy()
+    locations["charging_points"] = pd.array([], dtype="int64")
+    locations["average_charging_capacity"] = pd.array([], dtype="int64")
+    locations.index = locations.index + location_id_start
+    events = events.copy()
+    events["assigned_location"] = np.full(len(events), np.nan)
+    return locations, events
+
+
+def _draw_probabilities(locations: gpd.GeoDataFrame, weight_column: str) -> np.ndarray:
+    """Return the draw probability of every candidate, proportional to ``weight_column``.
+
+    NaN counts as zero weight (never drawn); if all weights are zero, every candidate is equally likely.
+    ``astype(float64)`` guards against object dtype after a ``pd.concat`` with an empty frame.
+    """
+    weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
+    weights_sum = weights.sum()
+    if weights_sum > 0:
+        return weights / weights_sum
+    return np.full(len(locations), 1.0 / len(locations))
+
+
+def _seed_arrays(locations: gpd.GeoDataFrame, existing_points_column, existing_capacity_column):
+    """Return the seeded ``(charging_points, average_charging_capacity)`` arrays of the candidates.
+
+    They come from the given columns (real infrastructure or the previous scenario year, see
+    location_registry.py) and are zero where a column is missing.
+    """
+    n_locations = len(locations)
+    if existing_points_column and existing_points_column in locations.columns:
+        charging_points = locations[existing_points_column].fillna(0).to_numpy().astype(np.int64)
+    else:
+        charging_points = np.zeros(n_locations, dtype=np.int64)
+    if existing_capacity_column and existing_capacity_column in locations.columns:
+        average_charging_capacity = locations[existing_capacity_column].fillna(0).to_numpy().astype(np.float64)
+    else:
+        average_charging_capacity = np.zeros(n_locations, dtype=np.float64)
+    return charging_points, average_charging_capacity
+
+
+def _weighted_choice(rng: np.random.Generator, candidates: np.ndarray, weights: np.ndarray):
+    """Draw one of ``candidates`` with probability proportional to ``weights`` (uniform if they sum to 0)."""
+    weight_sum = weights.sum()
+    if weight_sum > 0:
+        return rng.choice(candidates, p=weights / weight_sum)
+    return rng.choice(candidates)
+
+
+class _Progress:
+    """Console progress of a per-vehicle placement run; prints at most about eight lines per call.
+
+    Console writes across a nationwide run are a measurable cost, hence the coarse step.
+    """
+
+    def __init__(self, n_groups: int, label: str):
+        self.n_groups = n_groups
+        self.label = label
+        self.step = max(1, n_groups // 8)
+
+    def update(self, g_idx: int) -> None:
+        """Report vehicle group ``g_idx`` (0-based) if it is on the step grid or the last one."""
+        if g_idx % self.step == 0 or g_idx == self.n_groups - 1:
+            percent = (g_idx + 1) / self.n_groups * 100
+            utility.safe_print(
+                f"\r--- {self.label}: {g_idx + 1}/{self.n_groups} vehicles ({percent:.1f}%) ---",
+                end="", flush=True)
+
+    def finish(self) -> None:
+        """End the progress line."""
+        if self.n_groups:
+            utility.safe_print("")
+
+
+class _CappedDraw:
+    """Draw a location by weight among those that have not yet reached a point limit.
+
+    The restricted distribution is rebuilt lazily, only after a location became full. If every location
+    is at the limit, the unrestricted draw is used and counted in ``n_fallbacks``.
+    """
+
+    def __init__(self, probabilities: np.ndarray, charging_points: np.ndarray, limit: int):
+        self.probabilities = probabilities
+        self.limit = limit
+        self.has_room = charging_points < limit
+        self.n_fallbacks = 0
+        self._dirty = True
+        self._capped_probs = None
+
+    def draw(self, rng: np.random.Generator):
+        """Return the index of a drawn location."""
+        n_locations = len(self.probabilities)
+        if self._dirty:
+            pool_weights = self.probabilities * self.has_room
+            pool_sum = pool_weights.sum()
+            if pool_sum > 0:
+                self._capped_probs = pool_weights / pool_sum
+            elif self.has_room.any():
+                self._capped_probs = self.has_room / self.has_room.sum()
+            else:
+                self._capped_probs = None
+            self._dirty = False
+        if self._capped_probs is not None:
+            return rng.choice(n_locations, p=self._capped_probs)
+        # every location is at the limit: rather than leaving the vehicle unplaced
+        self.n_fallbacks += 1
+        return rng.choice(n_locations, p=self.probabilities)
+
+    def points_added(self, location: int, charging_points: np.ndarray) -> None:
+        """Mark ``location`` as full if it has reached the limit after gaining points."""
+        if self.has_room[location] and charging_points[location] >= self.limit:
+            self.has_room[location] = False
+            self._dirty = True
+
+
+def _pick_existing_location(rng, existing_idx, existing_weight, existing_availability, charging_points, start, end):
+    """Phase 1 of the per-event placement: a seeded location that is free during ``[start, end)``.
+
+    Drawn weighted by installed point count; None if there are no seeded locations or all are busy.
+    """
+    if not existing_idx.size:
+        return None
+    in_use_existing = existing_availability[:, start:end].max(axis=1)
+    free_existing_mask = in_use_existing < charging_points[existing_idx]
+    if not free_existing_mask.any():
+        return None
+    return _weighted_choice(rng, existing_idx[free_existing_mask], existing_weight[free_existing_mask])
+
+
+def _pick_reused_location(rng, opened_list, opened_availability, charging_points, probabilities,
+                          max_reuse_search, start, end):
+    """Phase 2 of the per-event placement: an already opened location that is free during ``[start, end)``.
+
+    Examines a random subsample (at most ``max_reuse_search``) of the opened locations, sampling POSITIONS
+    into ``opened_list`` / ``opened_availability`` (same row order) so that one vectorised gather replaces
+    per-candidate dict lookups, which were slower than the memmap read. The pick is weighted by
+    ``probabilities`` instead of "first free wins": with pre-seeded locations that all start open, "first
+    free wins" piles the demand on the first few rows and leaves the rest of the existing infrastructure
+    unused. Returns None if no examined location is free.
+    """
+    if not opened_list:
+        return None
+    opened_arr = np.asarray(opened_list)
+    n_opened = len(opened_arr)
+    if n_opened > max_reuse_search:
+        positions = rng.choice(n_opened, size=max_reuse_search, replace=False)
+    else:
+        positions = np.arange(n_opened)
+    search_idx = opened_arr[positions]
+    in_use = opened_availability[positions, start:end].max(axis=1)
+    free_mask = in_use < charging_points[search_idx]
+    if not free_mask.any():
+        return None
+    free_idx = search_idx[free_mask]
+    return _weighted_choice(rng, free_idx, probabilities[free_idx])
+
+
+def _pick_existing_for_vehicle(rng, windows, existing_idx, existing_weight, existing_availability,
+                               charging_points, max_search):
+    """Phase 1 of the per-vehicle placement: a seeded location with a free point in EVERY window.
+
+    Vectorised over a random subsample (``max_search``) of ``existing_idx`` drawn fresh per vehicle: a fixed
+    cap would hide every other existing location for the rest of the run. One numpy check per time window
+    of the vehicle; the pick among the fitting locations is weighted by seeded points. None if none fits.
+    """
+    if not existing_idx.size:
+        return None
+    if existing_idx.size > max_search:
+        search_positions = rng.choice(existing_idx.size, size=max_search, replace=False)
+    else:
+        search_positions = np.arange(existing_idx.size)
+    # Combining all windows of a vehicle into one fancy-index call is slower (large temporary array)
+    # than this per-window loop.
+    fits_mask = np.ones(search_positions.size, dtype=bool)
+    for s, e in windows:
+        if e > s:
+            # Slice the contiguous mirror at the sampled positions: no scattered gather, and the cost
+            # does not depend on the size of existing_idx.
+            in_use = existing_availability[search_positions, s:e].max(axis=1)
+            fits_mask &= in_use < charging_points[existing_idx[search_positions]]
+    if not fits_mask.any():
+        return None
+    fit_positions = search_positions[fits_mask]
+    return _weighted_choice(rng, existing_idx[fit_positions], existing_weight[fit_positions])
+
+
+def _pick_reused_for_vehicle(windows, opened_list, availability, charging_points, max_reuse_candidates):
+    """Phase 2 of the per-vehicle placement: one of the most recently opened locations that fits all windows.
+
+    Only the last ``max_reuse_candidates`` opened locations are examined; the first fit in their own order
+    wins. None if there is no fit.
+    """
+    tail = opened_list[-max_reuse_candidates:] if len(opened_list) > max_reuse_candidates else opened_list
+    search_pool = np.asarray(tail, dtype=np.int64)
+    if not search_pool.size:
+        return None
+    # Per-window loop for the same reason as in _pick_existing_for_vehicle.
+    fits_mask = np.ones(search_pool.size, dtype=bool)
+    for s, e in windows:
+        if e > s:
+            in_use = availability[search_pool, s:e].max(axis=1)
+            fits_mask &= in_use < charging_points[search_pool]
+    first_fit = np.flatnonzero(fits_mask)
+    if first_fit.size:
+        return search_pool[first_fit[0]]
+    return None
+
 
 def distribute_charging_events(
     locations: gpd.GeoDataFrame,
@@ -505,7 +717,6 @@ def distribute_charging_events(
     flexibility_multi_use: int = 0,
     return_mask: bool = False,
     seed: int = 1,
-    additional_street_input: bool = False,
     location_id_start: int = 0,
     existing_points_column: str = None,
     existing_capacity_column: str = None,
@@ -552,8 +763,6 @@ def distribute_charging_events(
         Also return the availability matrix.
     seed : int
         Unused (the passed `rng` is used).
-    additional_street_input : bool, default False
-        Passed to the fill_existing_only variant; otherwise only resets the unused availability_mask.
     location_id_start : int, default 0
         Offset added to the location index and to assigned_location.
     existing_points_column, existing_capacity_column : str, optional
@@ -587,7 +796,7 @@ def distribute_charging_events(
     if fill_existing_only:
         return distribute_charging_events_fill_existing_only(
             locations, events, weight_column, simulation_steps, flexibility_multi_use, rng, availability_mask,
-            additional_street_input= additional_street_input, location_id_start=location_id_start
+            location_id_start=location_id_start
         )
 
     n_locations = len(locations)
@@ -596,25 +805,12 @@ def distribute_charging_events(
     if n_locations == 0:
         # No candidate at all (e.g. the use case's area/weight filter removed every candidate): nothing can be
         # assigned, and rng.choice(0, ...) would raise.
-        locations = locations.reset_index().copy()
-        locations["charging_points"] = pd.array([], dtype="int64")
-        locations["average_charging_capacity"] = pd.array([], dtype="int64")
-        locations.index = locations.index + location_id_start
-        events = events.copy()
-        events["assigned_location"] = np.full(n_events, np.nan)
+        locations, events = _empty_candidates_result(locations, events, location_id_start)
         if return_mask:
             return locations, events, np.zeros((0, simulation_steps), dtype=np.uint8)
         return locations, events
 
-    # Normalise the weights. NaN counts as zero weight (never drawn); if all weights are zero, fall back to
-    # uniform probabilities. astype(float64) guards against object dtype after a pd.concat with an empty
-    # frame.
-    weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
-    weights_sum = weights.sum()
-    if weights_sum > 0:
-        probabilities = weights / weights_sum
-    else:
-        probabilities = np.full(n_locations, 1.0 / n_locations)
+    probabilities = _draw_probabilities(locations, weight_column)
 
     locations = locations.reset_index().copy()
 
@@ -629,14 +825,8 @@ def distribute_charging_events(
     # Plain numpy arrays instead of DataFrame lookups in the hot loop. The reuse search only considers opened
     # locations (charging_points > 0): locations with 0 points can never satisfy in_use < required, so
     # restricting the search is exact.
-    if existing_points_column and existing_points_column in locations.columns:
-        charging_points = locations[existing_points_column].fillna(0).to_numpy().astype(np.int64)
-    else:
-        charging_points = np.zeros(n_locations, dtype=np.int64)
-    if existing_capacity_column and existing_capacity_column in locations.columns:
-        average_charging_capacity = locations[existing_capacity_column].fillna(0).to_numpy().astype(np.float64)
-    else:
-        average_charging_capacity = np.zeros(n_locations, dtype=np.float64)
+    charging_points, average_charging_capacity = _seed_arrays(
+        locations, existing_points_column, existing_capacity_column)
 
     # Existing infrastructure (e.g. BNetzA register) gets a first-priority pass (Phase 1), weighted by its
     # installed point count rather than by weight_column (which is meant for new candidates). Captured before
@@ -672,54 +862,17 @@ def distribute_charging_events(
 
     for idx in range(n_events):
         start = event_start_arr[idx]
-        duration = event_time_arr[idx]
-        end = start + duration
+        end = start + event_time_arr[idx]
         capacity = capacity_arr[idx]
-
-        assigned = None
 
         # Phase 1: existing infrastructure first, weighted by installed point count. Phase 2/3 are only
         # reached if every existing site is full during this event's window.
-        if existing_idx.size:
-            in_use_existing = existing_availability[:, start:end].max(axis=1)
-            free_existing_mask = in_use_existing < charging_points[existing_idx]
-            if free_existing_mask.any():
-                free_existing = existing_idx[free_existing_mask]
-                free_existing_weights = existing_weight[free_existing_mask]
-                weight_sum = free_existing_weights.sum()
-                if weight_sum > 0:
-                    assigned = rng.choice(free_existing, p=free_existing_weights / weight_sum)
-                else:
-                    assigned = rng.choice(free_existing)
+        assigned = _pick_existing_location(
+            rng, existing_idx, existing_weight, existing_availability, charging_points, start, end)
 
         if assigned is None and fill_existing_first:
-            if additional_street_input:
-                availability_mask = np.zeros((n_locations, 2000))
-            if opened_list:
-                # Phase 2: sample POSITIONS into opened_list / opened_availability (same row order) so that
-                # one vectorised gather replaces per-candidate dict lookups, which were slower than the memmap
-                # read.
-                opened_arr = np.asarray(opened_list)
-                n_opened = len(opened_arr)
-                if n_opened > max_reuse_search:
-                    positions = rng.choice(n_opened, size=max_reuse_search, replace=False)
-                else:
-                    positions = np.arange(n_opened)
-                search_idx = opened_arr[positions]
-                in_use = opened_availability[positions, start:end].max(axis=1)
-                required = charging_points[search_idx]
-                free_mask = in_use < required
-                if free_mask.any():
-                    # Weighted pick among the free candidates (by weight_column) instead of "first free wins":
-                    # with pre-seeded locations that all start open, "first free wins" piles the demand on the
-                    # first few rows and leaves the rest of the existing infrastructure unused.
-                    free_idx = search_idx[free_mask]
-                    free_weights = probabilities[free_idx]
-                    weight_sum = free_weights.sum()
-                    if weight_sum > 0:
-                        assigned = rng.choice(free_idx, p=free_weights / weight_sum)
-                    else:
-                        assigned = rng.choice(free_idx)
+            assigned = _pick_reused_location(
+                rng, opened_list, opened_availability, charging_points, probabilities, max_reuse_search, start, end)
 
         # Phase 3: open a new charging point at a location drawn by weight_column.
         if assigned is None:
@@ -756,8 +909,6 @@ def distribute_charging_events(
         opened_availability[opened_pos[int(assigned)], start:end] += 1
         assigned_locations[idx] = assigned
 
-
-
     # Installed power = peak simultaneous nominal power of the placed events (see
     # installed_capacity_from_peak); the running mean in the loop is not used for the result.
     peak_power = peak_power_per_location(assigned_locations, event_start_arr,
@@ -773,8 +924,7 @@ def distribute_charging_events(
 
     if return_mask:
         return locations, events, availability
-    else:
-        return locations, events
+    return locations, events
 
 
 def distribute_charging_events_per_vehicle(
@@ -862,37 +1012,18 @@ def distribute_charging_events_per_vehicle(
     n_events = len(events)
 
     if n_locations == 0:
-        locations = locations.reset_index().copy()
-        locations["charging_points"] = pd.array([], dtype="int64")
-        locations["average_charging_capacity"] = pd.array([], dtype="int64")
-        locations.index = locations.index + location_id_start
-        events = events.copy()
-        events["assigned_location"] = np.full(n_events, np.nan)
+        locations, events = _empty_candidates_result(locations, events, location_id_start)
         if return_mask:
             return locations, events, np.zeros((0, simulation_steps), dtype=np.uint8)
         return locations, events
 
-    # Normalise the weights. NaN counts as zero weight (never drawn); if all weights are zero, fall back to
-    # uniform probabilities. astype(float64) guards against object dtype after a pd.concat with an empty
-    # frame.
-    weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
-    weights_sum = weights.sum()
-    if weights_sum > 0:
-        probabilities = weights / weights_sum
-    else:
-        probabilities = np.full(n_locations, 1.0 / n_locations)
+    probabilities = _draw_probabilities(locations, weight_column)
     locations = locations.reset_index().copy()
 
     # Seed from real existing infrastructure or the previous scenario year's output (see location_registry.py)
     # instead of starting empty.
-    if existing_points_column and existing_points_column in locations.columns:
-        charging_points = locations[existing_points_column].fillna(0).to_numpy().astype(np.int64)
-    else:
-        charging_points = np.zeros(n_locations, dtype=np.int64)
-    if existing_capacity_column and existing_capacity_column in locations.columns:
-        average_charging_capacity = locations[existing_capacity_column].fillna(0).to_numpy().astype(np.float64)
-    else:
-        average_charging_capacity = np.zeros(n_locations, dtype=np.float64)
+    charging_points, average_charging_capacity = _seed_arrays(
+        locations, existing_points_column, existing_capacity_column)
     availability = _new_availability_array(n_locations, simulation_steps, np.int16)
     assigned_locations = np.full(n_events, np.nan)
 
@@ -915,10 +1046,8 @@ def distribute_charging_events_per_vehicle(
 
     # {vehicle_id: array of row positions}, in order of first appearance
     vehicle_groups = events.groupby(vehicle_column, sort=False).indices
-
     n_groups = len(vehicle_groups)
-    # At most ~8 progress lines per call: console writes across a nationwide run are a measurable cost.
-    progress_step = max(1, n_groups // 8)
+    progress = _Progress(n_groups, label or "distribute_charging_events_per_vehicle")
 
     # Phase 1 costs O(n_groups * search width * windows per vehicle). Scale the width down as the number of
     # vehicles grows so the total cost per Gemeinde stays roughly constant (budget: 27,000 vehicles x 10,000
@@ -931,12 +1060,8 @@ def distribute_charging_events_per_vehicle(
     # find them.
     opened_list = list(existing_idx)
 
-    capped = max_points_per_location is not None
-    if capped:
-        has_room = charging_points < max_points_per_location
-        capped_dirty = True       # draw distribution is rebuilt lazily, only when a location becomes full
-        capped_probs = None
-        n_cap_fallbacks = 0
+    capped_draw = (_CappedDraw(probabilities, charging_points, max_points_per_location)
+                   if max_points_per_location is not None else None)
 
     for g_idx, rows in enumerate(vehicle_groups.values()):
         starts = event_start_arr[rows]
@@ -946,71 +1071,18 @@ def distribute_charging_events_per_vehicle(
         ends = starts + np.maximum(event_time_arr[rows], 1)
         windows = list(zip(starts, ends))
 
-        assigned = None
+        assigned = _pick_existing_for_vehicle(
+            rng, windows, existing_idx, existing_weight, existing_availability, charging_points,
+            effective_max_existing_search)
 
-        # Phase 1: existing infrastructure / prior-scenario locations, weighted by installed point count (as
-        # in distribute_charging_events()). Vectorised over all candidates of a random subsample of
-        # existing_idx drawn fresh per vehicle: a fixed cap would hide every other existing location for the
-        # rest of the run. One numpy check per time window of the vehicle; a location fits if all windows have
-        # a free point.
-        if existing_idx.size:
-            if existing_idx.size > effective_max_existing_search:
-                search_positions = rng.choice(existing_idx.size, size=effective_max_existing_search, replace=False)
-            else:
-                search_positions = np.arange(existing_idx.size)
-            # Combining all windows of a vehicle into one fancy-index call is slower (large temporary array)
-            # than this per-window loop.
-            fits_mask = np.ones(search_positions.size, dtype=bool)
-            for s, e in windows:
-                if e > s:
-                    # Slice the contiguous mirror at the sampled positions: no scattered gather, and the cost
-                    # does not depend on the size of existing_idx.
-                    in_use = existing_availability[search_positions, s:e].max(axis=1)
-                    fits_mask &= in_use < charging_points[existing_idx[search_positions]]
-            if fits_mask.any():
-                fit_positions = search_positions[fits_mask]
-                fit_idx = existing_idx[fit_positions]
-                fit_weights = existing_weight[fit_positions]
-                weight_sum = fit_weights.sum()
-                assigned = (rng.choice(fit_idx, p=fit_weights / weight_sum)
-                            if weight_sum > 0 else rng.choice(fit_idx))
-
-        # Phase 2: reuse one of the most recently opened max_reuse_candidates locations that fits all of this
-        # vehicle's windows; vectorised per window like Phase 1.
         if assigned is None:
-            tail = opened_list[-max_reuse_candidates:] if len(opened_list) > max_reuse_candidates else opened_list
-            search_pool = np.asarray(tail, dtype=np.int64)
-            if search_pool.size:
-                # Per-window loop for the same reason as in Phase 1.
-                fits_mask = np.ones(search_pool.size, dtype=bool)
-                for s, e in windows:
-                    if e > s:
-                        in_use = availability[search_pool, s:e].max(axis=1)
-                        fits_mask &= in_use < charging_points[search_pool]
-                first_fit = np.flatnonzero(fits_mask)
-                if first_fit.size:
-                    # The first fit in search_pool's own order wins.
-                    assigned = search_pool[first_fit[0]]
+            assigned = _pick_reused_for_vehicle(windows, opened_list, availability, charging_points,
+                                                max_reuse_candidates)
 
         # Phase 3: draw a location by weight (below the limit if capped) and add the points needed.
         if assigned is None:
-            if capped:
-                if capped_dirty:
-                    pool_weights = probabilities * has_room
-                    pool_sum = pool_weights.sum()
-                    if pool_sum > 0:
-                        capped_probs = pool_weights / pool_sum
-                    elif has_room.any():
-                        capped_probs = has_room / has_room.sum()
-                    else:
-                        capped_probs = None
-                    capped_dirty = False
-                if capped_probs is not None:
-                    assigned = rng.choice(n_locations, p=capped_probs)
-                else:
-                    # every location is at the limit: rather than leaving the vehicle unplaced
-                    n_cap_fallbacks += 1
-                    assigned = rng.choice(n_locations, p=probabilities)
+            if capped_draw is not None:
+                assigned = capped_draw.draw(rng)
             else:
                 assigned = rng.choice(n_locations, p=probabilities)
             was_unopened = charging_points[assigned] == 0
@@ -1028,9 +1100,8 @@ def distribute_charging_events_per_vehicle(
                 new_avg = (prev_avg * prev_count + capacity_arr[rows].mean() * max_needed) / (prev_count + max_needed)
                 charging_points[assigned] += max_needed
                 average_charging_capacity[assigned] = new_avg
-                if capped and has_room[assigned] and charging_points[assigned] >= max_points_per_location:
-                    has_room[assigned] = False
-                    capped_dirty = True
+                if capped_draw is not None:
+                    capped_draw.points_added(assigned, charging_points)
             if was_unopened and charging_points[assigned] > 0:
                 opened_list.append(assigned)
 
@@ -1049,14 +1120,8 @@ def distribute_charging_events_per_vehicle(
                     existing_availability[pos, s:e] += 1
         assigned_locations[rows] = assigned
 
-        if g_idx % progress_step == 0 or g_idx == n_groups - 1:
-            percent = (g_idx + 1) / n_groups * 100
-            utility.safe_print(
-                f"\r--- {label or 'distribute_charging_events_per_vehicle'}: "
-                f"{g_idx + 1}/{n_groups} vehicles ({percent:.1f}%) ---",
-                end="", flush=True)
-    if n_groups:
-        utility.safe_print("")
+        progress.update(g_idx)
+    progress.finish()
 
     locations["charging_points"] = charging_points
     # Installed power = peak simultaneous nominal power of the placed events (see
@@ -1065,8 +1130,8 @@ def distribute_charging_events_per_vehicle(
                                          event_start_arr + np.maximum(event_time_arr, 1), capacity_arr, n_locations)
     average_charging_capacity = installed_capacity_from_peak(charging_points, seed_points, seed_capacity, peak_power)
     locations["average_charging_capacity"] = np.rint(average_charging_capacity).astype(int)  # rounded to int
-    if capped and n_cap_fallbacks:
-        utility.safe_print(f"WARNING: {label or 'distribute_charging_events_per_vehicle'}: {n_cap_fallbacks:,} vehicle(s) "
+    if capped_draw is not None and capped_draw.n_fallbacks:
+        utility.safe_print(f"WARNING: {label or 'distribute_charging_events_per_vehicle'}: {capped_draw.n_fallbacks:,} vehicle(s) "
                            f"placed above max_points_per_location={max_points_per_location} (every location already at the limit)")
 
     events = events.copy()
@@ -1158,12 +1223,7 @@ def distribute_charging_events_household_capped(
     assert not tiered or return_overflow, "max_points_per_address needs return_overflow=True"
 
     if n_locations == 0:
-        locations = locations.reset_index().copy()
-        locations["charging_points"] = pd.array([], dtype="int64")
-        locations["average_charging_capacity"] = pd.array([], dtype="int64")
-        locations.index = locations.index + location_id_start
-        events = events.copy()
-        events["assigned_location"] = np.full(n_events, np.nan)
+        locations, events = _empty_candidates_result(locations, events, location_id_start)
         if tiered:
             return locations, events.iloc[0:0], events.drop(columns="assigned_location")
         return locations, events
@@ -1191,8 +1251,7 @@ def distribute_charging_events_household_capped(
     capacity_arr = events["station_charging_capacity"].to_numpy()
     vehicle_groups = events.groupby(vehicle_column, sort=False).indices
     n_groups = len(vehicle_groups)
-    # Few progress prints (~8 per call), see distribute_charging_events_per_vehicle.
-    progress_step = max(1, n_groups // 8)
+    progress = _Progress(n_groups, label or "distribute_charging_events_household_capped")
 
     assigned_locations = np.full(n_events, np.nan)
     if tiered:
@@ -1204,15 +1263,6 @@ def distribute_charging_events_household_capped(
     existing_unclaimed = existing_points.copy()
     existing_idx = np.nonzero(existing_points)[0]
 
-    def _progress(g_idx):
-        """Print a progress line for vehicle group g_idx (about 8 per call)."""
-        if g_idx % progress_step == 0 or g_idx == n_groups - 1:
-            percent = (g_idx + 1) / n_groups * 100
-            utility.safe_print(
-                f"\r--- {label or 'distribute_charging_events_household_capped'}: "
-                f"{g_idx + 1}/{n_groups} vehicles ({percent:.1f}%) ---",
-                end="", flush=True)
-
     for g_idx, rows in enumerate(vehicle_groups.values()):
         assigned = None
 
@@ -1222,10 +1272,7 @@ def distribute_charging_events_household_capped(
             free_mask = (existing_unclaimed[existing_idx] > 0) & has_room[existing_idx]
             if free_mask.any():
                 free_existing = existing_idx[free_mask]
-                free_weights = existing_unclaimed[free_existing].astype(np.float64)
-                weight_sum = free_weights.sum()
-                assigned = int(rng.choice(free_existing, p=free_weights / weight_sum)
-                               if weight_sum > 0 else rng.choice(free_existing))
+                assigned = int(_weighted_choice(rng, free_existing, existing_unclaimed[free_existing].astype(np.float64)))
 
         if assigned is None and tiered and not has_room.any():
             # every address is at the current tier: open the next one, or - at the limit - hand the vehicle back
@@ -1234,7 +1281,7 @@ def distribute_charging_events_household_capped(
                 household_cap[:] = tier
                 has_room = charging_points < household_cap
             if not has_room.any():
-                _progress(g_idx)
+                progress.update(g_idx)
                 continue          # assigned_locations stays NaN -> overflow event, placed by the caller
 
         if assigned is None:
@@ -1260,9 +1307,8 @@ def distribute_charging_events_household_capped(
             has_room[assigned] = False
         assigned_locations[rows] = assigned
 
-        _progress(g_idx)
-    if n_groups:
-        utility.safe_print("")
+        progress.update(g_idx)
+    progress.finish()
 
     if tiered:
         # installed power = peak simultaneous nominal power of the events at the address (1-2 vehicles)
@@ -1292,7 +1338,6 @@ def distribute_charging_events_fill_existing_only(
     max_shift_steps: int = 0,
     rng: np.random.Generator = None,
     availability_mask: np.array = None,
-    additional_street_input: bool = False,
     location_id_start: int = 0
 ):
     """Assign events to the first existing location with a free charging point; never opens new points.
@@ -1319,8 +1364,6 @@ def distribute_charging_events_fill_existing_only(
         Unused.
     availability_mask : numpy.ndarray
         Current occupancy matrix (n_locations, time steps); copied, the caller's array is not changed.
-    additional_street_input : bool, default False
-        If True, the passed mask is replaced by an all-zero (n_locations, 2000) matrix.
     location_id_start : int, default 0
         Offset added to the location index and to assigned_location.
 
@@ -1331,9 +1374,6 @@ def distribute_charging_events_fill_existing_only(
     events : pandas.DataFrame
         Copy of the events with assigned_location (float, NaN if unplaced).
     """
-    if additional_street_input:
-        availability_mask = np.zeros((len(locations), 2000))
-
     n_events = len(events)
 
     locations = locations.reset_index().copy()

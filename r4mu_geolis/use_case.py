@@ -9,7 +9,6 @@ The functions are called per Gemeinde (or per region) by the pipeline scripts (e
 All functions return ``(charging_points, energy_kWh, installed_power_kW)`` as integers; retail() and work()
 return additional elements in the multi-use scenarios (see their docstrings).
 """
-import heapq
 
 import geopandas as gpd
 import numpy as np
@@ -116,6 +115,64 @@ def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_co
         return 0, 0, 0
 
 
+def _street_events(uc_dict, events_after_multi_use: pd.DataFrame = None) -> pd.DataFrame:
+    """Return the street events that ``public()`` has to place.
+
+    Without the multi-use concept these are all events with ``charging_use_case == "street"``. With it, the
+    events that the multi-use locations could not serve replace them (``events_after_multi_use``); if the
+    multi-use group is not ``['Private', 'Commercial']``, the private street events are added to them.
+    """
+    all_events = uc_dict["charging_event"]
+    street = all_events["charging_use_case"] == "street"
+    if not uc_dict["multi_use_concept"]:
+        return all_events.loc[street].reset_index().reset_index()
+    if uc_dict["multi_use_group"] == ['Private', 'Commercial']:
+        return events_after_multi_use
+    commercial = events_after_multi_use.reset_index(drop=True)
+    private = all_events.loc[street & (all_events["Type"] == "Private")]
+    return pd.concat([private, commercial], ignore_index=True)
+
+
+def _public_candidates(poi: gpd.GeoDataFrame, home_street: gpd.GeoDataFrame, existing_points_column,
+                       existing_capacity_column) -> gpd.GeoDataFrame:
+    """Combine the POI and home-street candidates into one layer with a ``mode`` column.
+
+    ``mode`` is "not_home_street" for POIs and "home_street" for residential buildings. Existing-infrastructure
+    and candidate-identity columns are carried through the fixed column selections. The home-street candidates
+    are seeded with the previous scenario year's street locations (``street_existing_*``), not with the layer's
+    ``existing_points``, which are the apartment-wallbox seed of home().
+    """
+    poi = poi.rename(columns={'@id': 'id'})
+    extra_cols = [c for c in (existing_points_column, existing_capacity_column, "candidate_uid")
+                  if c and c in poi.columns]
+    home_extra_cols = [c for c in ("candidate_uid",) if c in home_street.columns]
+
+    home_seed_src = home_street
+    home = home_street[["weight", "geometry"] + home_extra_cols].copy()
+    if existing_points_column and "street_existing_points" in home_seed_src.columns:
+        home[existing_points_column] = home_seed_src["street_existing_points"].to_numpy()
+    if existing_capacity_column and "street_existing_capacity_kw" in home_seed_src.columns:
+        home[existing_capacity_column] = home_seed_src["street_existing_capacity_kw"].to_numpy()
+    if "Category_Weight" in poi.columns:
+        poi = poi.rename(columns={'Category_Weight': 'weight'})
+    poi = poi[["weight", "geometry"] + extra_cols]
+    home["mode"] = "home_street"
+    poi["mode"] = "not_home_street"
+    return pd.concat([home, poi], ignore_index=True)
+
+
+def _place_street_population(candidates, events, mode, simulation_steps, rng, existing_points_column,
+                             existing_capacity_column):
+    """Distribute one street event population over its candidates and tag locations and events with ``mode``."""
+    locations, located_events = uc_helpers.distribute_charging_events(
+        candidates, events, weight_column="weight", simulation_steps=simulation_steps, rng=rng,
+        fill_existing_first=True, existing_points_column=existing_points_column,
+        existing_capacity_column=existing_capacity_column)
+    locations["mode"] = mode
+    located_events["mode"] = mode
+    return locations, located_events
+
+
 def public(
     public_data_not_home_street: gpd.GeoDataFrame,
     public_data_home_street: gpd.GeoDataFrame,
@@ -127,28 +184,20 @@ def public(
 ):
     """Place the public street-charging events ("street" use case) onto public charging locations.
 
-    Two modes, selected by ``uc_dict["additional_public_input"]``:
-
-    * With additional public input, the events are not drawn onto candidates but re-assigned to the supplied
-      locations (``additional_public_locations`` / ``additional_public_events``) by a time-sweep: events are
-      processed in order of start time and put on the location with the highest current load that still has a
-      free point (capacity = ``charging_points``), so that few locations are used. Events that find no free
-      point are flagged ``unserved``; the new ``charging_points`` of a location is its observed peak load.
-    * Otherwise the events are split into home-street events (parked at "home") and all other street events.
-      Each part is distributed over its own candidate layer (residential buildings and public POIs), the
-      results are concatenated, and ``uc_helpers.postprocess_public_demands`` re-balances the events.
+    The events are split into home-street events (parked at "home") and all other street events. Each part is
+    distributed over its own candidate layer (residential buildings and public POIs), the results are
+    concatenated, and ``uc_helpers.postprocess_public_demands`` re-balances the events.
 
     Parameters
     ----------
     public_data_not_home_street : gpd.GeoDataFrame
         Candidate locations for street events that are not at home (public POIs). Needs a "weight" or
         "Category_Weight" column and point geometry.
-    public_data_home_street : gpd.GeoDataFrame or None
-        Candidate residential buildings for street events at home; ``None`` to use only the POI candidates.
+    public_data_home_street : gpd.GeoDataFrame
+        Candidate residential buildings for street events at home, with a "weight" column. May be empty.
     uc_dict : dict
         Run context (``charging_event``, ``random_seed``, ``columns_output_*``, ``result_dir``,
-        ``multi_use_concept``, ``multi_use_group``, ``additional_public_input`` and, in that mode,
-        ``additional_public_locations`` / ``additional_public_events``).
+        ``multi_use_concept``, ``multi_use_group``).
     charging_locations_public_after_multi_use : pd.DataFrame, optional
         Street events that could not be served by multi-use locations (as returned by retail() or work()).
         Only used if ``uc_dict["multi_use_concept"]`` is set; these events replace the street events.
@@ -167,290 +216,74 @@ def public(
 
     Notes
     -----
-    - In the candidate-placement mode, output locations carry an additional "mode" column ("street" or
-      "home_street"). The candidate layers are not used at all in the additional-input mode.
+    - Output locations carry an additional "mode" column ("street" or "home_street").
     """
     uc_id = "public"
-    charging_events_public = (
-        uc_dict["charging_event"]
-        .loc[uc_dict["charging_event"]["charging_use_case"] == "street"]
-        .reset_index()
-    )
+    charging_events = _street_events(uc_dict, charging_locations_public_after_multi_use)
+    events_home = charging_events.loc[charging_events["location"] == "home"].reset_index(drop=True)
+    events_not_home = charging_events.loc[charging_events["location"] != "home"].reset_index(drop=True)
 
-    if uc_dict["multi_use_concept"]:
+    in_region = _public_candidates(public_data_not_home_street, public_data_home_street,
+                                   existing_points_column, existing_capacity_column)
 
-        if uc_dict["multi_use_group"] == ['Private', 'Commercial']:
-            charging_events = charging_locations_public_after_multi_use
-        else:
-            charging_events_commercial = charging_locations_public_after_multi_use.reset_index(drop=True)
+    # The two populations are independent. Home street first: the random generator is shared, so the order
+    # fixes the results.
+    locations_home, located_home = _place_street_population(
+        in_region[in_region["mode"] == "home_street"], events_home, "home_street", simulation_steps,
+        uc_dict["random_seed"], existing_points_column, existing_capacity_column)
+    locations_public, located_public = _place_street_population(
+        in_region[in_region["mode"] == "not_home_street"], events_not_home, "street", simulation_steps,
+        uc_dict["random_seed"], existing_points_column, existing_capacity_column)
 
-            charging_events_private = uc_dict["charging_event"].loc[
-                (uc_dict["charging_event"]["charging_use_case"] == "street")
-                & (uc_dict["charging_event"]["Type"] == "Private")
-                ]
+    located_home["assigned_location"] = located_home["assigned_location"] + len(locations_public)
 
-            charging_events = pd.concat([charging_events_private, charging_events_commercial], ignore_index=True)
-    else:
-        charging_events = charging_events_public.reset_index()
+    charging_locations = pd.concat([locations_public, locations_home], ignore_index=True)
+    located_charging_events = pd.concat([located_public, located_home], ignore_index=True)
 
-    if uc_dict["additional_public_input"]:
+    # Merge charging events and locations
+    charging_locations["index"] = charging_locations.index
+    n_events_before_merge = len(located_charging_events)
+    located_charging_events = located_charging_events.merge(
+        charging_locations, left_on="assigned_location", right_on="index")
+    uc_helpers.check_event_loss("public", n_events_before_merge, len(located_charging_events), uc_dict)
 
-        charging_locations = uc_dict['additional_public_locations']
-        located_charging_events = uc_dict['additional_public_events']
+    located_charging_events_gdf = gpd.GeoDataFrame(located_charging_events, geometry="geometry")
 
-        located_charging_events_gdf = located_charging_events[
-            located_charging_events["event_id"].isin(charging_events["event_id"])
-        ]
+    # Generate ids and reduce columns
+    located_charging_events_gdf["location_id"] = uc_helpers.get_id(
+        uc_id, located_charging_events_gdf["assigned_location"].astype(int))
+    charging_locations["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations.index).astype(int))
 
-        events = located_charging_events_gdf.copy()
-        locs = charging_locations.copy()
+    columns_locations = uc_dict["columns_output_locations"].copy()
+    columns_locations.append("mode")
+    columns_events = uc_dict["columns_output_chargingevents"].copy()
+    columns_events.append("mode")
 
-        # Types and end time (discrete time, interval [start, end))
-        events["event_start"] = pd.to_numeric(events["event_start"], errors="coerce").astype("Int64")
-        events["event_time"] = pd.to_numeric(events["event_time"], errors="coerce").astype("Int64")
-        events = events.dropna(subset=["location_id", "event_start", "event_time"]).copy()
-        events["event_end"] = events["event_start"] + events["event_time"]
+    # Installed power the locations were seeded with (real BNetzA / previous-year capacity): the
+    # postprocessing below recomputes the power after moving events and must not fall below it.
+    if (existing_points_column and existing_capacity_column
+            and existing_points_column in charging_locations.columns
+            and existing_capacity_column in charging_locations.columns):
+        charging_locations["seed_installed_kw"] = (charging_locations[existing_points_column].fillna(0)
+                                                   * charging_locations[existing_capacity_column].fillna(0))
+        columns_locations.append("seed_installed_kw")
+    charging_locations = charging_locations[columns_locations]
+    located_charging_events_gdf = located_charging_events_gdf.rename(columns={"mode_x": "mode"})
+    located_charging_events_gdf = located_charging_events_gdf[columns_events]
 
-        # Capacity per location (hard upper limit)
-        cap = (
-            locs.set_index("location_id")["charging_points"]
-            .fillna(0).astype(int)
-            .to_dict()
-        )
-        all_locations = list(locs["location_id"].unique())
+    charging_locations = charging_locations[charging_locations["charging_points"] != 0]
 
-        # Current load and peak load per location
-        load = {lid: 0 for lid in all_locations}
-        max_load = {lid: 0 for lid in all_locations}
-
-        # Max-heap for consolidation: prefer the location with the highest current load.
-        # Entries are (-current_load, location_id) with lazy updates. This concentrates events on as few
-        # locations as possible, so unused locations (max_load == 0) drop out.
-        availQ = [(0, lid) for lid in all_locations if cap.get(lid, 0) > 0]
-        heapq.heapify(availQ)
-
-        # Global queue of end times: (end_time, location_id)
-        endQ = []
-
-        # Events sorted by start; longer events first on ties
-        ev_idx = events.sort_values(by=["event_start", "event_time"], ascending=[True, False]).index
-
-        # Result columns
-        events["assigned_location_id"] = pd.Series(pd.NA, index=events.index, dtype="Int64")
-        events["was_reassigned"] = False
-        events["unserved"] = False
-
-        def release_finished(until_time: int):
-            """Release all events ending at or before ``until_time`` (lower the load, refresh availQ)."""
-            while endQ and endQ[0][0] <= until_time:
-                end_t, lid = heapq.heappop(endQ)
-                load[lid] -= 1
-                # If capacity is free after the release, push the new (-load, lid) entry
-                if load[lid] < cap.get(lid, 0):
-                    heapq.heappush(availQ, (-load[lid], lid))
-
-        for idx in ev_idx:
-            start = int(events.at[idx, "event_start"])
-            end = int(events.at[idx, "event_end"])
-            orig = events.at[idx, "location_id"]
-
-            # 1) First release the charging events that have finished
-            release_finished(start)
-
-            chosen = None
-
-            # 2) Location with the highest current load and free capacity (max-heap, lazy updates)
-            while availQ:
-                neg_cand_load, cand = heapq.heappop(availQ)
-                # skip stale entries
-                if neg_cand_load != -load[cand]:
-                    continue
-                # only take it if capacity is still free
-                if load[cand] < cap.get(cand, 0):
-                    chosen = cand
-                    break
-            # if none is free the event is unserved
-
-            if chosen is None:
-                events.at[idx, "unserved"] = True
-                continue
-
-            # 3) Assign
-            load[chosen] += 1
-            max_load[chosen] = max(max_load[chosen], load[chosen])
-            heapq.heappush(endQ, (end, chosen))
-
-            # The location may remain available: write its new state to availQ
-            if load[chosen] < cap.get(chosen, 0):
-                heapq.heappush(availQ, (-load[chosen], chosen))
-
-            events.at[idx, "assigned_location_id"] = chosen
-            events.at[idx, "was_reassigned"] = (chosen != orig)
-
-        # 4) New charging_points = observed peak per location
-        #    (the minimum number of simultaneous points needed under the capacity limit)
-        peak_series = pd.Series(max_load, name="charging_points")
-        locs = locs.copy()
-        locs["charging_points"] = locs["location_id"].map(peak_series).fillna(0).astype(int)
-
-        # 5) Overwrite location_id and geometry with the assigned location (not for unserved events)
-        mask_assigned = events["assigned_location_id"].notna()
-        events.loc[mask_assigned, "location_id"] = events.loc[mask_assigned, "assigned_location_id"].astype(
-            events["location_id"].dtype)
-        # Update the event geometry as well, otherwise location_id and geometry diverge after reassignment.
-        loc_geom_map = locs.set_index("location_id")["geometry"]
-        new_geom = events.loc[mask_assigned, "location_id"].map(loc_geom_map)
-        events.loc[mask_assigned, "geometry"] = new_geom.values
-
-        charging_locations = locs[locs["charging_points"] > 0].reset_index(drop=True)
-        located_charging_events_gdf = events
-
-    else:
-
-        charging_events_home_street = charging_events.loc[
-            charging_events["location"] == "home"
-        ].reset_index(drop=True)
-        charging_events_not_home_street = charging_events.loc[
-            charging_events["location"] != "home"
-        ].reset_index(drop=True)
-        in_region_home_street = public_data_home_street
-
-        in_region_not_home_street = public_data_not_home_street
-
-        if in_region_home_street is not None:
-
-            in_region_not_home_street = in_region_not_home_street.rename(columns={'@id': 'id'})
-            # Carry existing-infrastructure and candidate-identity columns through the fixed column
-            # selections below if present.
-            extra_cols = [c for c in (existing_points_column, existing_capacity_column, "candidate_uid")
-                          if c and c in in_region_not_home_street.columns]
-            home_extra_cols = [c for c in ("candidate_uid",) if c in in_region_home_street.columns]
-            if uc_dict["additional_public_input"]:
-                in_region_home_street = in_region_home_street[["weight", "charging_points", "average_charging_capacity", "geometry"] + home_extra_cols]
-                in_region_not_home_street = in_region_not_home_street[["weight", "charging_points", "average_charging_capacity", "geometry"] + extra_cols]
-            else:
-                home_seed_src = in_region_home_street
-                in_region_home_street = in_region_home_street[["weight", "geometry"] + home_extra_cols].copy()
-                # home_street is seeded with the previous scenario year's street locations on these
-                # buildings (street_existing_*), NOT with the layer's existing_points, which are the
-                # apartment-wallbox seed of home().
-                if existing_points_column and "street_existing_points" in home_seed_src.columns:
-                    in_region_home_street[existing_points_column] = home_seed_src["street_existing_points"].to_numpy()
-                if existing_capacity_column and "street_existing_capacity_kw" in home_seed_src.columns:
-                    in_region_home_street[existing_capacity_column] = home_seed_src["street_existing_capacity_kw"].to_numpy()
-                if "Category_Weight" in in_region_not_home_street.columns:
-                    in_region_not_home_street = in_region_not_home_street.rename(columns={'Category_Weight': 'weight'})
-                in_region_not_home_street = in_region_not_home_street[["weight", "geometry"] + extra_cols]
-            in_region_home_street["mode"] = "home_street"
-            in_region_not_home_street["mode"] = "not_home_street"
-
-            in_region = pd.concat([in_region_home_street, in_region_not_home_street], ignore_index=True)
-
-        else:
-            in_region = in_region_not_home_street
-
-        (
-            charging_locations_public_home,
-            located_charging_events_public_home,
-        ) = uc_helpers.distribute_charging_events(
-            in_region[in_region["mode"] == "home_street"],
-            charging_events_home_street,
-            weight_column="weight",
-            simulation_steps=simulation_steps,
-            rng=uc_dict["random_seed"],
-            fill_existing_first=True,
-            additional_street_input=bool(uc_dict["additional_public_input"]),
-            # The home_street candidates are the same layer that home() places onto, but they must not be
-            # seeded with its existing_points (apartment-wallbox seed): the two calls place independent
-            # event populations, so sharing the seed would double-count. The candidate selection above
-            # therefore copies street_existing_points/_capacity_kw into the existing_* columns read here.
-            existing_points_column=existing_points_column,
-            existing_capacity_column=existing_capacity_column,
-        )
-        charging_locations_public_home["mode"] = "home_street"
-        located_charging_events_public_home["mode"] = "home_street"
-
-        (
-            charging_locations_public,
-            located_charging_events_public,
-        ) = uc_helpers.distribute_charging_events(
-            in_region[in_region["mode"] == "not_home_street"],
-            charging_events_not_home_street,
-            weight_column="weight",
-            simulation_steps=simulation_steps,
-            rng=uc_dict["random_seed"],
-            fill_existing_first=True,
-            additional_street_input=bool(uc_dict["additional_public_input"]),
-            existing_points_column=existing_points_column,
-            existing_capacity_column=existing_capacity_column,
-        )
-
-        charging_locations_public["mode"] = "street"
-        located_charging_events_public["mode"] = "street"
-
-        located_charging_events_public_home[
-            "assigned_location"
-        ] = located_charging_events_public_home["assigned_location"] + len(
-            charging_locations_public
-        )
-
-        # concat charging events and location at home and public
-        charging_locations = pd.concat(
-            [charging_locations_public, charging_locations_public_home], ignore_index=True
-        )
-        located_charging_events = pd.concat(
-            [located_charging_events_public, located_charging_events_public_home],
-            ignore_index=True,
-        )
-
-        # Merge charging events and locations
-        charging_locations["index"] = charging_locations.index
-        _n_events_before_merge = len(located_charging_events)
-        located_charging_events = located_charging_events.merge(
-            charging_locations, left_on="assigned_location", right_on="index"
-        )
-        uc_helpers.check_event_loss("public", _n_events_before_merge, len(located_charging_events), uc_dict)
-
-        located_charging_events_gdf = gpd.GeoDataFrame(
-            located_charging_events, geometry="geometry"
-        )
-
-        # Generate ids and reduce columns
-        located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[
-            "assigned_location"].astype(int))
-        charging_locations["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations.index).astype(int))
-
-        columns_locations = uc_dict["columns_output_locations"].copy()
-        columns_locations.append("mode")
-
-        columns_events = uc_dict["columns_output_chargingevents"].copy()
-        columns_events.append("mode")
-
-        # Installed power the locations were seeded with (real BNetzA / previous-year capacity): the
-        # postprocessing below recomputes the power after moving events and must not fall below it.
-        if (existing_points_column and existing_capacity_column
-                and existing_points_column in charging_locations.columns
-                and existing_capacity_column in charging_locations.columns):
-            charging_locations["seed_installed_kw"] = (charging_locations[existing_points_column].fillna(0)
-                                                       * charging_locations[existing_capacity_column].fillna(0))
-            columns_locations.append("seed_installed_kw")
-        charging_locations = charging_locations[columns_locations]
-        located_charging_events_gdf = located_charging_events_gdf.rename(columns={"mode_x": "mode"})
-        located_charging_events_gdf = located_charging_events_gdf[columns_events]
-
-        charging_locations = charging_locations[charging_locations["charging_points"] != 0]
-
-        charging_locations, located_charging_events = uc_helpers.postprocess_public_demands(
-            charging_locations, located_charging_events_gdf)
-        charging_locations = charging_locations.drop(columns=["seed_installed_kw"], errors="ignore")
-
+    charging_locations, located_charging_events = uc_helpers.postprocess_public_demands(
+        charging_locations, located_charging_events_gdf)
+    charging_locations = charging_locations.drop(columns=["seed_installed_kw"], errors="ignore")
     charging_locations = charging_locations[charging_locations["charging_points"] != 0]
 
     utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
     utility.save(located_charging_events_gdf, uc_id, "charging-events", uc_dict)
 
     return (int(charging_locations["charging_points"].sum()), int(charging_events["energy"].sum()),
-            int((charging_locations["average_charging_capacity"]*charging_locations["charging_points"]).sum()))
+            int((charging_locations["average_charging_capacity"] * charging_locations["charging_points"]).sum()))
+
 
 def home(home_data: gpd.GeoDataFrame, uc_dict, mode, simulation_steps=2000, vehicle_column=None,
          existing_points_column=None, existing_capacity_column=None, label=None,
