@@ -20,6 +20,7 @@ import pathlib
 import pandas as pd
 
 from r4mu_geolis import vehicle_input as vi
+
 # Official BBSR RegioStaR7 codes/labels (see consolidate.py).
 RS7_CODE = {
     "SR_Metro": (71, "Metropolen"),

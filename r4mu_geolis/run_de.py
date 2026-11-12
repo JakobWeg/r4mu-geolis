@@ -57,17 +57,18 @@ import traceback
 import warnings
 from datetime import datetime
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
-import geopandas as gpd
 
 from r4mu_geolis import data_de_candidates as dc
 from r4mu_geolis import existing_infrastructure as ei
 from r4mu_geolis import municipality_boundaries as mb
 from r4mu_geolis import use_case as uc
 from r4mu_geolis import use_case_helpers as uc_helpers
-from r4mu_geolis import vehicle_input as vi
 from r4mu_geolis import utility
+from r4mu_geolis import vehicle_input as vi
+
 # candidate_uid prefix of the synthetic hpc_highway candidate at the Gemeinde's representative point (see
 # _synthetic_center_candidate). consolidate.py imports this constant to flag synthetic locations. Kept
 # separate from SYNTHETIC_CENTER_PREFIX: this exact string is stored in the candidate_uids of earlier scenario
@@ -648,7 +649,6 @@ def _process_gemeinde(ags: str):
 
     if config["run_retail"]:
         candidates = dc.load_candidates(prepared_dir, "retail", ags)
-        existing_points_column = existing_cols.get("existing_points_column")
         if candidates.empty:
             candidates = _synthetic_center_candidate(ags, "retail")
         if not candidates.empty:

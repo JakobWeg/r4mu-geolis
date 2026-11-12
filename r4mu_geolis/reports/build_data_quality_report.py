@@ -25,6 +25,8 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from r4mu_geolis import run_de
+
+
 def _read_columns(path: pathlib.Path, columns: list) -> pd.DataFrame:
     """Read only the given columns of a parquet file into a DataFrame."""
     return pq.read_table(path, columns=columns).to_pandas()

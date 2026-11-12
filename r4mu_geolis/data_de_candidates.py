@@ -19,6 +19,7 @@ import pandas as pd
 from r4mu_geolis import existing_infrastructure as ei
 from r4mu_geolis import location_registry as lr
 from r4mu_geolis import utility
+
 # Public use cases that the BNetzA register can pre-seed (home/work are private charging and not in the
 # register), and the weight column each one uses (see LAYER_CONFIG below).
 EXISTING_INFRASTRUCTURE_LAYERS = {"retail", "public_poi", "hpc_urban", "hpc_rural"}

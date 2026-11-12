@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from r4mu_geolis import utility
+
 # Registry keys have the form "<use_case>::<candidate_uid>". Both the internal use case names (public,
 # hpc_urban, hpc_highway) and the output spec names are accepted. candidate_uids consist only of letters,
 # digits and underscores, so any other character indicates a corrupted key.

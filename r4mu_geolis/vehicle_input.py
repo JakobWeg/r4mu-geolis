@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from r4mu_geolis import utility
+
 # Long RegioStaR7-Typ labels of the input Excel file -> short codes used as pool folder names and in
 # SimBEV's regions.csv.
 REGIOSTAR7_LABELS = {

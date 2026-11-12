@@ -9,12 +9,14 @@ The functions are called per Gemeinde (or per region) by the pipeline scripts (e
 All functions return ``(charging_points, energy_kWh, installed_power_kW)`` as integers; retail() and work()
 return additional elements in the multi-use scenarios (see their docstrings).
 """
-from r4mu_geolis import utility
-import pandas as pd
+import heapq
+
 import geopandas as gpd
 import numpy as np
+import pandas as pd
+
 from r4mu_geolis import use_case_helpers as uc_helpers
-import heapq
+from r4mu_geolis import utility
 
 # Fixed stream marker for retail()'s own random generator.
 RETAIL_RNG_STREAM = 1

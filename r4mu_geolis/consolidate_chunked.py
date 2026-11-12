@@ -37,10 +37,11 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from r4mu_geolis import location_registry as lr
 from r4mu_geolis import consolidate as ro
+from r4mu_geolis import location_registry as lr
 from r4mu_geolis import utility
 from r4mu_geolis import vehicle_input as vi
+
 MAX_BATCH_RETRIES = 6  # attempts per batch before the orchestrator gives up
 
 

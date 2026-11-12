@@ -10,15 +10,16 @@ street events before placement. Time is counted in steps of 15 minutes (96 per d
 Main entry points: distribute_charging_events, distribute_charging_events_per_vehicle,
 distribute_charging_events_household_capped, postprocess_public_demands.
 """
+import math
 import os
 import pathlib
 import tempfile
 
-from r4mu_geolis import utility
-import pandas as pd
 import geopandas as gpd
 import numpy as np
-import math
+import pandas as pd
+
+from r4mu_geolis import utility
 
 # Directory for memmap-backed availability matrices, set once per worker process by run_de.py (see
 # set_availability_scratch_dir). The (n_locations x simulation_steps) occupancy matrix dominates memory for
@@ -220,7 +221,6 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
     increase_mask = demand_aligned > charging_locations["charging_points"]
     decrease_mask = demand_aligned < charging_locations["charging_points"]
 
-    zugeschlagene_punkte = int((demand_aligned[increase_mask] - charging_locations.loc[increase_mask, "charging_points"]).sum())
     charging_locations.loc[increase_mask, "charging_points"] = demand_aligned[increase_mask].astype(int)
     charging_locations.loc[decrease_mask, "charging_points"] = demand_aligned[decrease_mask].astype(int)
     charging_locations = charging_locations.reset_index(drop=True)
@@ -339,7 +339,7 @@ def park_time_limitation(charging_events, data_dict, charging_use_case):
         dauern = df.loc[mask, "event_time"].to_numpy()
         lade_arr = df.loc[mask, "energy"].to_numpy() / df.loc[mask, "station_charging_capacity"].to_numpy() * 4
         limited = np.fromiter(
-            (begrenze_event(s, d, l) for s, d, l in zip(starts, dauern, lade_arr)),
+            (begrenze_event(s, d, charge) for s, d, charge in zip(starts, dauern, lade_arr)),
             dtype=np.int64, count=len(starts),
         )
         df.loc[mask, "event_time"] = limited
@@ -654,8 +654,6 @@ def distribute_charging_events(
     event_time_arr = events["event_time"].to_numpy()
     capacity_arr = events["station_charging_capacity"].to_numpy()
 
-    progress_step = (n_events // 10000 + 1) if n_events > 10000 else None
-
     # Opened locations (charging_points > 0), tracked incrementally instead of np.nonzero() per event. Seeded
     # with the already opened (existing) locations.
     opened_list = list(np.nonzero(charging_points)[0])
@@ -758,8 +756,6 @@ def distribute_charging_events(
         opened_availability[opened_pos[int(assigned)], start:end] += 1
         assigned_locations[idx] = assigned
 
-        if progress_step and idx % progress_step == 0:
-            percent = (idx + 1) / n_events * 100
 
 
     # Installed power = peak simultaneous nominal power of the placed events (see
@@ -1338,17 +1334,7 @@ def distribute_charging_events_fill_existing_only(
     if additional_street_input:
         availability_mask = np.zeros((len(locations), 2000))
 
-    n_locations = len(locations)
     n_events = len(events)
-
-    # Normalise the weights. NaN counts as zero weight; if all weights are zero, fall back to uniform
-    # probabilities. (The probabilities are not used further in this variant.)
-    weights = locations[weight_column].fillna(0).to_numpy().astype(np.float64)
-    weights_sum = weights.sum()
-    if weights_sum > 0:
-        probabilities = weights / weights_sum
-    else:
-        probabilities = np.full(n_locations, 1.0 / n_locations)
 
     locations = locations.reset_index().copy()
     locations["charging_points"] = locations["charging_points"].astype(int)  # Ensure the column is integer
