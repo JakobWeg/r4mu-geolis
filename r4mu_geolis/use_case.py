@@ -17,8 +17,21 @@ import pandas as pd
 from r4mu_geolis import use_case_helpers as uc_helpers
 from r4mu_geolis import utility
 
-# Fixed stream marker for retail()'s own random generator.
+# Fixed stream markers for the use cases' own random generators (see _stream_rng).
 RETAIL_RNG_STREAM = 1
+WORK_OFFICE_RNG_STREAM = 2
+
+
+def _stream_rng(uc_dict, stream: int) -> np.random.Generator:
+    """Own generator for one purpose: seeded with ``(seed, ags, stream)``, or ``seed`` alone without an AGS.
+
+    The stream marker keeps the sequences of different purposes apart, and the generator does not depend on
+    how many random numbers the other use cases of the Gemeinde consumed.
+    """
+    if uc_dict.get("ags") is not None:
+        return np.random.default_rng((uc_dict["seed"], int(uc_dict["ags"]), stream))
+    return np.random.default_rng(uc_dict["seed"])
+
 
 def _events_of_use_case(uc_dict, charging_use_case: str) -> pd.DataFrame:
     """Return the events with the given ``charging_use_case`` (index reset into an "index" column)."""
@@ -543,15 +556,18 @@ def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weigh
 
     Notes
     -----
-    - The office flag is drawn from numpy's global random state, not from ``uc_dict["random_seed"]``.
+    - The office flag (multi-use scenario only) is drawn from its own generator seeded with
+      ``(seed, ags, WORK_OFFICE_RNG_STREAM)`` (``seed`` alone without ``ags``), so it is reproducible and does
+      not change how many random numbers the placement consumes from ``uc_dict["random_seed"]``.
     """
     uc_id = "work"
     multi_use = uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "work"
 
     charging_events = _events_of_use_case(uc_dict, "work")
-    charging_events['office'] = np.random.choice([True, False], size=len(charging_events),
-                                                 p=[uc_dict["share_office_parking"],
-                                                    1 - uc_dict["share_office_parking"]])
+    if multi_use:
+        charging_events['office'] = _stream_rng(uc_dict, WORK_OFFICE_RNG_STREAM).choice(
+            [True, False], size=len(charging_events),
+            p=[uc_dict["share_office_parking"], 1 - uc_dict["share_office_parking"]])
 
     if multi_use:
         (charging_locations_work, located_charging_events,
@@ -604,7 +620,7 @@ def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weigh
     return (int(charging_locations_office["charging_points"].sum()), int(located_charging_events_gdf_office["energy"].sum()),
             _installed_power(charging_locations_office),
             int(charging_locations_not_office["charging_points"].sum()), int(located_charging_events_gdf_not_office["energy"].sum()),
-            int((charging_locations_not_office["average_charging_capacity"] * charging_locations["charging_points"]).sum()),
+            _installed_power(charging_locations_not_office),
             charging_events_public_no_multi_use_possible)
 
 def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
@@ -679,10 +695,7 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
     # Own RNG so that retail locations are deterministic and independent of how many random numbers the
     # other use cases of the Gemeinde consumed. Seeded per Gemeinde (seed, AGS) plus a fixed stream marker,
     # so the stream differs from the general per-Gemeinde generator. Without an AGS the plain seed is used.
-    if uc_dict.get("ags") is not None:
-        rng_retail = np.random.default_rng((uc_dict["seed"], int(uc_dict["ags"]), RETAIL_RNG_STREAM))
-    else:
-        rng_retail = np.random.default_rng(uc_dict["seed"])
+    rng_retail = _stream_rng(uc_dict, RETAIL_RNG_STREAM)
     (
         charging_locations_retail,
         located_charging_events,
