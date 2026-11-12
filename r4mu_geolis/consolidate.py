@@ -772,7 +772,7 @@ def _write_small_tables(ev_pool_batches: list, mapping_muni_batches: list, out_d
     return ev_pool_all, mapping_muni_all
 
 
-def _write_locations(location_batches: list, out_dir: pathlib.Path, drop_candidate_uid: bool):
+def write_locations(location_batches: list, out_dir: pathlib.Path, drop_candidate_uid: bool):
     """Write ev_charging_location from the per-Gemeinde location rows; return the final number of locations.
 
     Returns None if there are no location rows. Duplicated location ids (a real-world candidate matched by
@@ -811,7 +811,7 @@ def _write_locations(location_batches: list, out_dir: pathlib.Path, drop_candida
     return final_n_locations
 
 
-def _write_count_municipality(mapping_muni_all: pd.DataFrame, ev_pool_all: pd.DataFrame, out_dir: pathlib.Path) -> None:
+def write_count_municipality(mapping_muni_all: pd.DataFrame, ev_pool_all: pd.DataFrame, out_dir: pathlib.Path) -> None:
     """Write ev_count_municipality: sampled vehicles per Gemeinde and car type, plus rs7_id."""
     # The car types keep
     # this pipeline's own vocabulary (bev_commercial, phev_commercial, bev_light_duty_vehicle) instead of
@@ -830,9 +830,34 @@ def _write_count_municipality(mapping_muni_all: pd.DataFrame, ev_pool_all: pd.Da
     ev_count_municipality.to_parquet(out_dir / "ev_count_municipality.parquet", engine="pyarrow", index=False)
 
 
-def _write_metadata(cfg: "cp.ConfigParser", args: argparse.Namespace, registry_path: pathlib.Path,
-                    result_dir: pathlib.Path, out_dir: pathlib.Path, offsets: dict, final_n_locations) -> None:
-    """Write ``metadata_geolis_run.json`` and copy ``metadata_simbev_run.json`` from the SimBEV pool run."""
+def load_run_config(config_file) -> "cp.ConfigParser":
+    """Read the run config, which supplies the metadata and the report switches.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``config_file`` does not exist: the run metadata would otherwise silently be incomplete
+        (scenario_name, random_seed, simbev_pool_dir, previous_scenario_dir null, no SimBEV metadata copied).
+    """
+    config_path = pathlib.Path(config_file)
+    if not config_path.is_file():
+        raise FileNotFoundError(
+            f"--config_file {config_path} not found (cwd={pathlib.Path.cwd()}) - refusing to write "
+            f"metadata_geolis_run.json with scenario_name/random_seed/simbev_pool_dir/previous_scenario_dir "
+            f"silently left null and metadata_simbev_run.json not copied"
+        )
+    cfg = cp.ConfigParser()
+    cfg.read(config_path)
+    return cfg
+
+
+def write_metadata(cfg: "cp.ConfigParser", args: argparse.Namespace, registry_path: pathlib.Path,
+                   result_dir: pathlib.Path, out_dir: pathlib.Path, offsets: dict, final_n_locations,
+                   extra: dict = None) -> None:
+    """Write ``metadata_geolis_run.json`` and copy ``metadata_simbev_run.json`` from the SimBEV pool run.
+
+    ``extra`` entries are appended to the metadata.
+    """
     simbev_pool_dir = cfg.get("data", "simbev_pool_dir", fallback=None) if cfg.has_section("data") else None
     if simbev_pool_dir:
         simbev_metadata_src = pathlib.Path(simbev_pool_dir) / "metadata_simbev_run.json"
@@ -853,6 +878,7 @@ def _write_metadata(cfg: "cp.ConfigParser", args: argparse.Namespace, registry_p
         "n_distinct_evs": int(offsets["ev"]),
         "n_event_rows": int(offsets["event"]),
         "n_locations": int(final_n_locations) if final_n_locations is not None else int(offsets["location"]),
+        **(extra or {}),
     }
     with open(out_dir / "metadata_geolis_run.json", "w") as f:
         json.dump(geolis_metadata, f, indent=2, default=str)
@@ -993,8 +1019,8 @@ def main():
     registry.save()
 
     ev_pool_all, mapping_muni_all = _write_small_tables(ev_pool_batches, mapping_muni_batches, out_dir)
-    final_n_locations = _write_locations(location_batches, out_dir, args.drop_candidate_uid)
-    _write_count_municipality(mapping_muni_all, ev_pool_all, out_dir)
+    final_n_locations = write_locations(location_batches, out_dir, args.drop_candidate_uid)
+    write_count_municipality(mapping_muni_all, ev_pool_all, out_dir)
 
     print(f"--- done: {offsets['mapping_muni']} sampled vehicle instances ({offsets['ev']} distinct EVs/pool profiles, "
           f"{offsets['event']} event rows - dedup ratio {offsets['mapping_muni'] / max(1, offsets['ev']):.1f}x), "
@@ -1002,16 +1028,8 @@ def main():
 
     # Metadata files of the target format: metadata_simbev_run.json is copied from the SimBEV pool run
     # that produced the vehicle profiles; metadata_geolis_run.json documents this run's parameters.
-    config_path = pathlib.Path(args.config_file)
-    if not config_path.is_file():
-        raise FileNotFoundError(
-            f"--config_file {config_path} not found (cwd={pathlib.Path.cwd()}) - refusing to write "
-            f"metadata_geolis_run.json with scenario_name/random_seed/simbev_pool_dir/previous_scenario_dir "
-            f"silently left null and metadata_simbev_run.json not copied"
-        )
-    cfg = cp.ConfigParser()
-    cfg.read(config_path)
-    _write_metadata(cfg, args, registry_path, result_dir, out_dir, offsets, final_n_locations)
+    cfg = load_run_config(args.config_file)
+    write_metadata(cfg, args, registry_path, result_dir, out_dir, offsets, final_n_locations)
     _build_reports(cfg, args, result_dir, out_dir)
 
 

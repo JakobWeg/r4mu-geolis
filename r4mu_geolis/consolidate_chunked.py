@@ -25,14 +25,11 @@ import configparser as cp
 import datetime
 import json
 import pathlib
-import shutil
 import subprocess
 import sys
 import time
-import warnings
 
 import geopandas as gpd
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -288,6 +285,79 @@ def _stream_merge_parquet(shard_files: list, out_path: pathlib.Path, encoding: d
         pq.write_table(pf.read(), out_path, **encoding)
 
 
+def _run_batches(args, batches: list, checkpoint_dir: pathlib.Path) -> None:
+    """Run every batch without a done marker in a worker subprocess, retrying failed batches.
+
+    Raises
+    ------
+    RuntimeError
+        If a batch fails MAX_BATCH_RETRIES times in a row.
+    """
+    for batch_index in range(len(batches)):
+        if _batch_done_marker(checkpoint_dir, batch_index).is_file():
+            continue
+        for attempt in range(1, MAX_BATCH_RETRIES + 1):
+            print(f"--- launching batch {batch_index}/{len(batches) - 1} (attempt {attempt}) ---", flush=True)
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [sys.executable, "-u", "-m", "r4mu_geolis.consolidate_chunked",
+                 "--worker",
+                 "--batch_index", str(batch_index),
+                 "--checkpoint_dir", str(checkpoint_dir),
+                 "--result_dir", str(args.result_dir),
+                 "--out_dir", str(args.out_dir),
+                 "--vehicle_input_file", str(args.vehicle_input_file),
+                 "--location_registry_path", str(args.location_registry_path),
+                 "--eta_cp", str(args.eta_cp)],
+            )
+            elapsed = time.monotonic() - t0
+            if proc.returncode == 0 and _batch_done_marker(checkpoint_dir, batch_index).is_file():
+                print(f"--- batch {batch_index} succeeded in {elapsed:.0f}s ---", flush=True)
+                break
+            print(f"--- batch {batch_index} FAILED (exit code {proc.returncode}, {elapsed:.0f}s) ---", flush=True)
+            if attempt == MAX_BATCH_RETRIES:
+                raise RuntimeError(
+                    f"batch {batch_index} (AGS {batches[batch_index][0]}..{batches[batch_index][-1]}) "
+                    f"failed {MAX_BATCH_RETRIES} times in a row - stopping rather than silently retrying "
+                    f"forever. Fix the underlying issue (see this batch's own stderr above) and re-run "
+                    f"this same command - already-completed batches are skipped automatically.")
+
+
+def _merge_shards(args, batches: list, checkpoint_dir: pathlib.Path, out_dir: pathlib.Path):
+    """Merge the shards of all batches into the final output tables.
+
+    Returns
+    -------
+    int or None
+        The number of locations in ev_charging_location (None if no batch produced a location).
+    """
+    shard_lists = {key: [] for key in ["ev_pool", "mapping_muni", "location", "event", "mapping_event_loc"]}
+    for batch_index in range(len(batches)):
+        paths = _batch_shard_paths(checkpoint_dir, batch_index)
+        for key, path in paths.items():
+            if path.is_file():
+                shard_lists[key].append(path)
+
+    _stream_merge_parquet(shard_lists["event"], out_dir / "ev_event.parquet", ro.EV_EVENT_ENCODING)
+    _stream_merge_parquet(shard_lists["mapping_event_loc"], out_dir / "ev_mapping_event_location.parquet", ro.MAPPING_EVENT_LOC_ENCODING)
+
+    ev_pool_all = pd.concat([pd.read_parquet(p) for p in shard_lists["ev_pool"]], ignore_index=True)
+    # A profile can only be a new ev_pool row in several batches if the checkpointed profile_registry
+    # failed; deduplicate defensively, since a repeated ev_id would make ev_pool wrong.
+    ev_pool_all = ev_pool_all.drop_duplicates("ev_id", keep="first").reset_index(drop=True)
+    pq.write_table(pa.Table.from_pandas(ev_pool_all, preserve_index=False), out_dir / "ev_pool.parquet",
+                    use_dictionary=["rs7_id", "type"], column_encoding={"ev_id": "DELTA_BINARY_PACKED"}, version="2.6")
+
+    mapping_muni_all = pd.concat([pd.read_parquet(p) for p in shard_lists["mapping_muni"]], ignore_index=True)
+    pq.write_table(pa.Table.from_pandas(mapping_muni_all, preserve_index=False), out_dir / "ev_mapping_ev_municipality.parquet",
+                    use_dictionary=["ags", "ev_id"], column_encoding={"id": "DELTA_BINARY_PACKED"}, version="2.6")
+
+    final_n_locations = ro.write_locations(
+        [gpd.read_parquet(p) for p in shard_lists["location"]], out_dir, args.drop_candidate_uid)
+    ro.write_count_municipality(mapping_muni_all, ev_pool_all, out_dir)
+    return final_n_locations
+
+
 def run_orchestrator(args):
     """Run all batches in worker subprocesses, then merge the shards into the final output.
 
@@ -336,124 +406,19 @@ def run_orchestrator(args):
 
     print(f"--- {len(ags_list)} Gemeinden in {len(batches)} batches of up to {args.batch_size} ---", flush=True)
 
-    for batch_index in range(len(batches)):
-        if _batch_done_marker(checkpoint_dir, batch_index).is_file():
-            continue
-        for attempt in range(1, MAX_BATCH_RETRIES + 1):
-            print(f"--- launching batch {batch_index}/{len(batches) - 1} (attempt {attempt}) ---", flush=True)
-            t0 = time.monotonic()
-            proc = subprocess.run(
-                [sys.executable, "-u", "-m", "r4mu_geolis.consolidate_chunked",
-                 "--worker",
-                 "--batch_index", str(batch_index),
-                 "--checkpoint_dir", str(checkpoint_dir),
-                 "--result_dir", str(args.result_dir),
-                 "--out_dir", str(args.out_dir),
-                 "--vehicle_input_file", str(args.vehicle_input_file),
-                 "--location_registry_path", str(args.location_registry_path),
-                 "--eta_cp", str(args.eta_cp)],
-            )
-            elapsed = time.monotonic() - t0
-            if proc.returncode == 0 and _batch_done_marker(checkpoint_dir, batch_index).is_file():
-                print(f"--- batch {batch_index} succeeded in {elapsed:.0f}s ---", flush=True)
-                break
-            print(f"--- batch {batch_index} FAILED (exit code {proc.returncode}, {elapsed:.0f}s) ---", flush=True)
-            if attempt == MAX_BATCH_RETRIES:
-                raise RuntimeError(
-                    f"batch {batch_index} (AGS {batches[batch_index][0]}..{batches[batch_index][-1]}) "
-                    f"failed {MAX_BATCH_RETRIES} times in a row - stopping rather than silently retrying "
-                    f"forever. Fix the underlying issue (see this batch's own stderr above) and re-run "
-                    f"this same command - already-completed batches are skipped automatically.")
+    _run_batches(args, batches, checkpoint_dir)
 
     print("--- all batches done, merging shards into final output ---", flush=True)
-    shard_lists = {key: [] for key in ["ev_pool", "mapping_muni", "location", "event", "mapping_event_loc"]}
-    for batch_index in range(len(batches)):
-        paths = _batch_shard_paths(checkpoint_dir, batch_index)
-        for key, path in paths.items():
-            if path.is_file():
-                shard_lists[key].append(path)
-
-    _stream_merge_parquet(shard_lists["event"], out_dir / "ev_event.parquet", ro.EV_EVENT_ENCODING)
-    _stream_merge_parquet(shard_lists["mapping_event_loc"], out_dir / "ev_mapping_event_location.parquet", ro.MAPPING_EVENT_LOC_ENCODING)
-
-    ev_pool_all = pd.concat([pd.read_parquet(p) for p in shard_lists["ev_pool"]], ignore_index=True)
-    # A profile can only be a new ev_pool row in several batches if the checkpointed profile_registry
-    # failed; deduplicate defensively, since a repeated ev_id would make ev_pool wrong.
-    ev_pool_all = ev_pool_all.drop_duplicates("ev_id", keep="first").reset_index(drop=True)
-    pq.write_table(pa.Table.from_pandas(ev_pool_all, preserve_index=False), out_dir / "ev_pool.parquet",
-                    use_dictionary=["rs7_id", "type"], column_encoding={"ev_id": "DELTA_BINARY_PACKED"}, version="2.6")
-
-    mapping_muni_all = pd.concat([pd.read_parquet(p) for p in shard_lists["mapping_muni"]], ignore_index=True)
-    pq.write_table(pa.Table.from_pandas(mapping_muni_all, preserve_index=False), out_dir / "ev_mapping_ev_municipality.parquet",
-                    use_dictionary=["ags", "ev_id"], column_encoding={"id": "DELTA_BINARY_PACKED"}, version="2.6")
-
-    final_n_locations = None
-    if shard_lists["location"]:
-        loc_frames = [gpd.read_parquet(p) for p in shard_lists["location"]]
-        all_locations = gpd.GeoDataFrame(pd.concat(loc_frames, ignore_index=True), geometry="geometry", crs=loc_frames[0].crs)
-        if all_locations["location_id"].duplicated().any():
-            merged = all_locations.groupby("location_id", as_index=False).agg({
-                "charging_points": "sum", "average_charging_capacity": "max", "use_case": "first",
-                "candidate_uid": "first", "is_synthetic_location": "first", "geometry": "first",
-            })
-            all_locations = gpd.GeoDataFrame(merged, geometry="geometry", crs=loc_frames[0].crs)
-        loc_dictionary_cols = ["charging_points", "average_charging_capacity", "use_case"]
-        if args.drop_candidate_uid:
-            all_locations = all_locations.drop(columns=["candidate_uid"])
-        else:
-            loc_dictionary_cols.append("candidate_uid")
-        all_locations.to_parquet(out_dir / "ev_charging_location.parquet", use_dictionary=loc_dictionary_cols,
-                                  column_encoding={"location_id": "DELTA_BINARY_PACKED"}, version="2.6")
-        final_n_locations = len(all_locations)
-
-    joined = mapping_muni_all.merge(ev_pool_all[["ev_id", "rs7_id", "type"]], on="ev_id")
-    counts = joined.pivot_table(index="ags", columns="type", values="id", aggfunc="count", fill_value=0)
-    rs7_per_ags = joined.groupby("ags")["rs7_id"].first()
-    car_type_order = [c for c in vi.CAR_TYPE_COLUMNS.values() if c in counts.columns]
-    ev_count_municipality = counts[car_type_order].reset_index()
-    ev_count_municipality[car_type_order] = ev_count_municipality[car_type_order].astype(np.int32)
-    ev_count_municipality["rs7_id"] = ev_count_municipality["ags"].map(rs7_per_ags).astype(np.int8)
-    ev_count_municipality.to_parquet(out_dir / "ev_count_municipality.parquet", engine="pyarrow", index=False)
+    final_n_locations = _merge_shards(args, batches, checkpoint_dir, out_dir)
 
     offsets, _ = _load_state(checkpoint_dir, len(batches))
     print(f"--- done: {offsets['mapping_muni']} sampled vehicle instances ({offsets['ev']} distinct EVs/pool profiles, "
           f"{offsets['event']} event rows), {offsets['location']} locations, "
           f"{offsets['mapping_event_loc']} event-location mappings ---", flush=True)
 
-    config_path = pathlib.Path(args.config_file)
-    if not config_path.is_file():
-        raise FileNotFoundError(
-            f"--config_file {config_path} not found (cwd={pathlib.Path.cwd()}) - refusing to write "
-            f"metadata_geolis_run.json with scenario_name/random_seed/simbev_pool_dir/previous_scenario_dir "
-            f"silently left null and metadata_simbev_run.json not copied"
-        )
-    cfg = cp.ConfigParser()
-    cfg.read(config_path)
-    simbev_pool_dir = cfg.get("data", "simbev_pool_dir", fallback=None) if cfg.has_section("data") else None
-    if simbev_pool_dir:
-        simbev_metadata_src = pathlib.Path(simbev_pool_dir) / "metadata_simbev_run.json"
-        if simbev_metadata_src.is_file():
-            shutil.copyfile(simbev_metadata_src, out_dir / "metadata_simbev_run.json")
-        else:
-            warnings.warn(f"metadata_simbev_run.json not found at {simbev_metadata_src} - "
-                           f"not copied into {out_dir}")
-    geolis_metadata = {
-        "scenario_name": cfg.get("data", "scenario_name", fallback=None) if cfg.has_section("data") else None,
-        "vehicle_input_file": str(args.vehicle_input_file),
-        "simbev_pool_dir": simbev_pool_dir,
-        "previous_scenario_dir": cfg.get("data", "previous_scenario_dir", fallback=None) if cfg.has_section("data") else None,
-        "location_registry_path": str(args.location_registry_path),
-        "random_seed": cfg.getint("basic", "random_seed", fallback=None) if cfg.has_section("basic") else None,
-        "result_dir": str(result_dir),
-        "consolidated_at": datetime.datetime.now().isoformat(),
-        "n_vehicle_instances": int(offsets["mapping_muni"]),
-        "n_distinct_evs": int(offsets["ev"]),
-        "n_event_rows": int(offsets["event"]),
-        "n_locations": int(final_n_locations) if final_n_locations is not None else int(offsets["location"]),
-        "consolidation_method": "consolidate_chunked.py (batched/checkpointed)",
-    }
-    with open(out_dir / "metadata_geolis_run.json", "w") as f:
-        json.dump(geolis_metadata, f, indent=2, default=str)
+    cfg = ro.load_run_config(args.config_file)
+    ro.write_metadata(cfg, args, args.location_registry_path, result_dir, out_dir, offsets, final_n_locations,
+                      extra={"consolidation_method": "consolidate_chunked.py (batched/checkpointed)"})
     print("--- consolidation complete ---", flush=True)
 
 

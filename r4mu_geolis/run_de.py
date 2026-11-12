@@ -719,21 +719,8 @@ def _process_gemeinde(ags: str):
     return ags, run.results_summary
 
 
-def main():
-    """Run the DE-wide allocation: parse arguments, prepare inputs, process all Gemeinden in a pool.
-
-    Steps: read the config; make sure the VG250 boundaries exist; load the vehicle demand and the SimBEV
-    pool (converted once into a Parquet cache); convert the BNetzA register if enabled; prepare the
-    candidate layers; build the synthetic fallback candidates (representative points, plus the capacity of
-    synthetic candidates from the previous scenario year); choose the processing order; run
-    :func:`process_gemeinde` for every AGS in a ``multiprocessing.Pool``; write ``result_summary_DE.csv``.
-
-    Notes
-    -----
-    - The nationwide merge of per-Gemeinde outputs is not done here; ``consolidate.py`` reads the
-      ``gemeinden/`` directory, so do not delete it before that step.
-    - Without ``--result_dir`` a new ``results/_DE_<timestamp>`` directory with ``metadata.json`` is created.
-    """
+def _parse_args() -> argparse.Namespace:
+    """Parse the command line (see :func:`main`); ``--ags_file`` is read into ``args.ags``."""
     parser = argparse.ArgumentParser(description="DE-wide charging infrastructure allocation")
     parser.add_argument("--config_file", default="config_DE.cfg")
     parser.add_argument("--limit", type=int, default=None, help="only process the first N Gemeinden (testing)")
@@ -755,6 +742,121 @@ def main():
     args = parser.parse_args()
     if args.ags_file:
         args.ags = pathlib.Path(args.ags_file).read_text().split()
+    return args
+
+
+def _build_synthetic_center(municipalities: gpd.GeoDataFrame, previous_scenario_dir) -> dict:
+    """Build the data for the synthetic fallback candidates, handed to every worker via ``_init_worker``.
+
+    Parameters
+    ----------
+    municipalities : geopandas.GeoDataFrame
+        Gemeinde boundaries with an ``AGS`` column.
+    previous_scenario_dir : str or None
+        Output of the previous scenario year; its synthetic locations give the capacity that a synthetic
+        candidate of this year is seeded with.
+
+    Returns
+    -------
+    dict
+        ``{"centroids": {AGS: point}, "existing": {(use_case, AGS): (points, kW)}, "crs": crs}``.
+    """
+    synthetic_center = {
+        # representative_point(), not centroid(): the centroid of a concave or multi-part Gemeinde can lie
+        # in a neighbouring Gemeinde. A synthetic candidate carried forward to the next scenario year would
+        # then be assigned to the neighbour (data_de_candidates.assign_ags) and be seeded twice. The dict
+        # key stays "centroids".
+        "centroids": dict(zip(municipalities["AGS"], municipalities.geometry.representative_point())),
+        "existing": {},
+        "crs": municipalities.crs,
+    }
+    if previous_scenario_dir:
+        prev_locations = pd.read_parquet(
+            pathlib.Path(previous_scenario_dir) / "ev_charging_location.parquet",
+            columns=["candidate_uid", "charging_points", "average_charging_capacity"],
+        )
+        candidate_uid_str = prev_locations["candidate_uid"].astype(str)
+        existing = {}
+        for uc in SYNTHETIC_CENTER_USE_CASES:
+            prefix = _synthetic_center_prefix(uc)
+            prev_synthetic = prev_locations[candidate_uid_str.str.startswith(prefix)]
+            for _, row in prev_synthetic.iterrows():
+                ags = row["candidate_uid"][len(prefix):]
+                existing[(uc, ags)] = (int(row["charging_points"]), float(row["average_charging_capacity"]))
+        synthetic_center["existing"] = existing
+    return synthetic_center
+
+
+def _open_result_dir(result_dir_arg, config: dict) -> pathlib.Path:
+    """Return the results directory: the given one, or a new ``results/_DE_<timestamp>`` with ``metadata.json``."""
+    if result_dir_arg:
+        result_dir = pathlib.Path(result_dir_arg)
+        result_dir.mkdir(parents=True, exist_ok=True)
+        # metadata.json is deliberately not overwritten: it documents the config of the original full run.
+    else:
+        timestamp = datetime.now().strftime("%y-%m-%d_%H%M%S")
+        result_dir = pathlib.Path("results", f"_DE_{timestamp}")
+        result_dir.mkdir(parents=True, exist_ok=True)
+        with open(result_dir / "metadata.json", "w") as f:
+            json.dump(config, f, default=str)
+    return result_dir
+
+
+def _processing_order(ags_list: list, demand_per_ags: pd.Series, random_seed: int) -> list:
+    """Return the Gemeinden in the order in which the pool processes them.
+
+    Large Gemeinden are spaced out between shuffled smaller ones; see the comments below.
+    """
+    # Processing order. pool.imap_unordered dispatches in list order, so the order controls the load:
+    # - Large Gemeinden should start early, otherwise a few workers process the last big cities alone
+    #   while the others idle.
+    # - They must be spaced out: if all workers grab a megacity at the same time, memory runs out (each
+    #   samples as many pool files as it has vehicles).
+    # The order does not affect results or ids (consolidate.py re-sorts by AGS).
+    by_demand_desc = sorted(ags_list, key=lambda a: demand_per_ags.get(a, 0), reverse=True)
+    # Fixed number of "large" Gemeinden to space out, not scaled by n_workers: it depends on the
+    # nationwide demand distribution (hundreds of Gemeinden above 10k vehicles in later scenario years).
+    large_count = 1000
+    large, rest = by_demand_desc[:large_count], by_demand_desc[large_count:]
+    # The filler between the spaced-out large cities must be shuffled. Demand order puts the next-largest
+    # cities next to each large one, and natural AGS order puts whole regions (e.g. Ruhrgebiet) of similar
+    # size next to each other; both bring several big cities onto workers at the same time.
+    rest = list(rest)
+    np.random.default_rng(random_seed).shuffle(rest)
+    ags_list = list(rest)
+    if large:
+        step = max(1, len(rest) // len(large))
+        for i, ags in enumerate(large):
+            ags_list.insert(min(i * step, len(ags_list)), ags)
+    return ags_list
+
+
+def _write_result_summary(all_results: dict, result_dir: pathlib.Path) -> None:
+    """Write ``result_summary_DE.csv`` (one row per AGS and use case) from the per-Gemeinde summaries."""
+    rows = []
+    for ags, summary in all_results.items():
+        for uc_name, values in summary.items():
+            rows.append({"AGS": ags, "use_case": uc_name, **values})
+    result_summary = pd.DataFrame(rows)
+    result_summary.to_csv(result_dir / "result_summary_DE.csv", index=False)
+
+
+def main():
+    """Run the DE-wide allocation: parse arguments, prepare inputs, process all Gemeinden in a pool.
+
+    Steps: read the config; make sure the VG250 boundaries exist; load the vehicle demand and the SimBEV
+    pool (converted once into a Parquet cache); convert the BNetzA register if enabled; prepare the
+    candidate layers; build the synthetic fallback candidates (representative points, plus the capacity of
+    synthetic candidates from the previous scenario year); choose the processing order; run
+    :func:`process_gemeinde` for every AGS in a ``multiprocessing.Pool``; write ``result_summary_DE.csv``.
+
+    Notes
+    -----
+    - The nationwide merge of per-Gemeinde outputs is not done here; ``consolidate.py`` reads the
+      ``gemeinden/`` directory, so do not delete it before that step.
+    - Without ``--result_dir`` a new ``results/_DE_<timestamp>`` directory with ``metadata.json`` is created.
+    """
+    args = _parse_args()
 
     config = parse_config(pathlib.Path("scenario", args.config_file))
 
@@ -785,41 +887,9 @@ def main():
                            existing_infrastructure_path=existing_infrastructure_path,
                            previous_scenario_dir=config["previous_scenario_dir"])
 
-    # Data for the synthetic fallback candidates, built once here and handed to every worker via _init_worker.
-    synthetic_center = {
-        # representative_point(), not centroid(): the centroid of a concave or multi-part Gemeinde can lie
-        # in a neighbouring Gemeinde. A synthetic candidate carried forward to the next scenario year would
-        # then be assigned to the neighbour (data_de_candidates.assign_ags) and be seeded twice. The dict
-        # key stays "centroids".
-        "centroids": dict(zip(municipalities["AGS"], municipalities.geometry.representative_point())),
-        "existing": {},
-        "crs": municipalities.crs,
-    }
-    if config["previous_scenario_dir"]:
-        prev_locations = pd.read_parquet(
-            pathlib.Path(config["previous_scenario_dir"]) / "ev_charging_location.parquet",
-            columns=["candidate_uid", "charging_points", "average_charging_capacity"],
-        )
-        candidate_uid_str = prev_locations["candidate_uid"].astype(str)
-        existing = {}
-        for uc in SYNTHETIC_CENTER_USE_CASES:
-            prefix = _synthetic_center_prefix(uc)
-            prev_synthetic = prev_locations[candidate_uid_str.str.startswith(prefix)]
-            for _, row in prev_synthetic.iterrows():
-                ags = row["candidate_uid"][len(prefix):]
-                existing[(uc, ags)] = (int(row["charging_points"]), float(row["average_charging_capacity"]))
-        synthetic_center["existing"] = existing
+    synthetic_center = _build_synthetic_center(municipalities, config["previous_scenario_dir"])
 
-    if args.result_dir:
-        result_dir = pathlib.Path(args.result_dir)
-        result_dir.mkdir(parents=True, exist_ok=True)
-        # metadata.json is deliberately not overwritten: it documents the config of the original full run.
-    else:
-        timestamp = datetime.now().strftime("%y-%m-%d_%H%M%S")
-        result_dir = pathlib.Path("results", f"_DE_{timestamp}")
-        result_dir.mkdir(parents=True, exist_ok=True)
-        with open(result_dir / "metadata.json", "w") as f:
-            json.dump(config, f, default=str)
+    result_dir = _open_result_dir(args.result_dir, config)
 
     ags_list = sorted(demand_df["AGS"].unique())
     if args.ags:
@@ -827,27 +897,7 @@ def main():
     elif args.limit:
         ags_list = ags_list[: args.limit]
     else:
-        # Processing order. pool.imap_unordered dispatches in list order, so the order controls the load:
-        # - Large Gemeinden should start early, otherwise a few workers process the last big cities alone
-        #   while the others idle.
-        # - They must be spaced out: if all workers grab a megacity at the same time, memory runs out (each
-        #   samples as many pool files as it has vehicles).
-        # The order does not affect results or ids (consolidate.py re-sorts by AGS).
-        by_demand_desc = sorted(ags_list, key=lambda a: demand_per_ags.get(a, 0), reverse=True)
-        # Fixed number of "large" Gemeinden to space out, not scaled by n_workers: it depends on the
-        # nationwide demand distribution (hundreds of Gemeinden above 10k vehicles in later scenario years).
-        large_count = 1000
-        large, rest = by_demand_desc[:large_count], by_demand_desc[large_count:]
-        # The filler between the spaced-out large cities must be shuffled. Demand order puts the next-largest
-        # cities next to each large one, and natural AGS order puts whole regions (e.g. Ruhrgebiet) of similar
-        # size next to each other; both bring several big cities onto workers at the same time.
-        rest = list(rest)
-        np.random.default_rng(config["random_seed"]).shuffle(rest)
-        ags_list = list(rest)
-        if large:
-            step = max(1, len(rest) // len(large))
-            for i, ags in enumerate(large):
-                ags_list.insert(min(i * step, len(ags_list)), ags)
+        ags_list = _processing_order(ags_list, demand_per_ags, config["random_seed"])
 
     t0 = time.time()
     all_results = {}
@@ -870,12 +920,7 @@ def main():
     if not args.result_dir:
         shutil.rmtree(pathlib.Path(result_dir, "_availability_scratch"), ignore_errors=True)
 
-    rows = []
-    for ags, summary in all_results.items():
-        for uc_name, values in summary.items():
-            rows.append({"AGS": ags, "use_case": uc_name, **values})
-    result_summary = pd.DataFrame(rows)
-    result_summary.to_csv(result_dir / "result_summary_DE.csv", index=False)
+    _write_result_summary(all_results, result_dir)
 
     # gemeinden/ is intentionally kept: consolidate.py reads the raw per-Gemeinde output from it.
     # Delete it yourself after the consolidation to free disk space.
