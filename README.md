@@ -104,6 +104,17 @@ once per vehicle instance, so sums over `ev_event` must be weighted by the numbe
   deviate from the local building stock.
 - The results are one realisation (random seed in the config), not an expected value.
 
+## Documentation
+
+The documentation (method, configuration, result tables, API reference) is in `docs/` and is built with Sphinx:
+
+```bash
+pip install -e ".[docs]"
+sphinx-build -b html docs docs/_build/html
+```
+
+`.readthedocs.yaml` configures the build on Read the Docs.
+
 ## Tests
 
 ```bash

@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.5"]
+docs = ["sphinx>=7.2", "furo>=2024.1.29", "myst-parser>=2.0", "sphinx-copybutton>=0.5"]
 
 [project.scripts]
 r4mu-geolis = "r4mu_geolis.__main__:main"

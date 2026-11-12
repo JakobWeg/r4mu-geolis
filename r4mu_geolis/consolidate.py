@@ -1,7 +1,7 @@
 """Consolidate a run_de.py result directory into the six normalised Parquet tables.
 
 Final post-processing step of the pipeline. Reads the per-Gemeinde raw output of run_de.py
-(gemeinden/<ags>/*.parquet and vehicle_profiles/<ags>.parquet) and writes the eGon-data target format
+(``gemeinden/<ags>/`` Parquet files and ``vehicle_profiles/<ags>.parquet``) and writes the eGon-data target format
 (ev_pool, ev_event, ev_charging_location, ev_mapping_ev_municipality, ev_mapping_event_location,
 ev_count_municipality) plus metadata_geolis_run.json and, optionally, the three report files.
 Profiles are deduplicated: ev_id identifies a distinct SimBEV driving profile, not a sampled vehicle,

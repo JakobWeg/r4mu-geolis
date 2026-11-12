@@ -37,6 +37,7 @@ Configuration file (``parse_config``; sections of ``scenario/config_DE.cfg``):
     [uc_params]
         charging_time_limit, charging_time_limit_duration, charging_time_limit_start, charging_time_limit_end,
         work_max_charging_points (0 = no limit), home_detached_max_points (0 = no limit).
+
     Other sections and keys (e.g. [analysis], eta_cp) are not read here.
 
 Output in ``results/_DE_<yy-mm-dd_HHMMSS>/``:

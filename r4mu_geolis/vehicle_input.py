@@ -1,7 +1,7 @@
 """Vehicle demand per municipality and the SimBEV driving-profile pool sampled by the DE-wide runs.
 
 Reads the vehicle counts per Gemeinde from input_vehicles_<year>.xlsx, indexes the SimBEV pool
-(base_..._simbev_run/<RegioStaR7 type>/<car_type>_NNNNN_events.csv), converts the pool once to Parquet,
+(``base_..._simbev_run/<RegioStaR7 type>/<car_type>_NNNNN_events.csv``), converts the pool once to Parquet,
 draws pool profiles for each Gemeinde (sample_vehicles) and builds that Gemeinde's charging-event and
 vehicle-profile tables (build_charging_events_for_gemeinde). Used by run_de.py; the vehicle_profiles output
 is consolidated later by consolidate.py.

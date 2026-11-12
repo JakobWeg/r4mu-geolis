@@ -142,7 +142,7 @@ def prepare_candidates(data_dir: str | pathlib.Path, prepared_dir: str | pathlib
     existing_infrastructure_path : str or pathlib.Path, optional
         GeoPackage with BNetzA facilities (see existing_infrastructure.py).
     previous_scenario_dir : str or pathlib.Path, optional
-        Output directory (normalized_...) of an earlier scenario year, containing
+        Output directory (``normalized_...``) of an earlier scenario year, containing
         ev_charging_location.parquet.
         Mutually exclusive with existing_infrastructure_path.
 
