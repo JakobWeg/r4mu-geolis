@@ -487,6 +487,66 @@ footer{margin-top:48px; padding-top:18px; border-top:1px solid var(--rule); colo
 """
 
 
+JOIN_DIAGRAM_SVG = """    <svg viewBox="0 0 900 260" role="img" aria-label="Join-Diagramm der Ausgabetabellen">
+      <rect class="jm-box" x="14" y="16" width="190" height="76" rx="3"/>
+      <text class="jm-t" x="26" y="36">ev_pool</text>
+      <text class="jm-s" x="26" y="51">je simuliertem Profil</text>
+      <text class="jm-s" x="26" y="66">◦ ev_id, rs7_id, type</text>
+
+      <rect class="jm-box" x="14" y="160" width="190" height="76" rx="3"/>
+      <text class="jm-t" x="26" y="180">ev_mapping_ev_municipality</text>
+      <text class="jm-s" x="26" y="195">Fahrzeug → Gemeinde</text>
+      <text class="jm-s" x="26" y="210">◦ ev_id, ags</text>
+      <path class="jm-l" d="M108 92 L108 160"/>
+
+      <rect class="jm-box" x="340" y="16" width="200" height="76" rx="3"/>
+      <text class="jm-t" x="352" y="36">ev_event</text>
+      <text class="jm-s" x="352" y="51">je möglichem Ladeevent</text>
+      <text class="jm-s" x="352" y="66">◦ event_id, ev_id, kW</text>
+
+      <rect class="jm-box" x="340" y="140" width="200" height="96" rx="3"/>
+      <text class="jm-t" x="352" y="160">ev_mapping_event_location</text>
+      <text class="jm-s" x="352" y="175">Faktentabelle</text>
+      <text class="jm-s" x="352" y="190">◦ event_id → ev_event</text>
+      <text class="jm-s" x="352" y="205">◦ location_id → locations</text>
+      <path class="jm-l" d="M440 92 L440 140"/>
+      <path class="jm-l" d="M204 198 C270 198 300 198 340 188" stroke-dasharray="4 3"/>
+
+      <rect class="jm-box" x="686" y="140" width="200" height="96" rx="3"/>
+      <text class="jm-t" x="698" y="160">ev_charging_location</text>
+      <text class="jm-s" x="698" y="175">je geöffnetem Standort</text>
+      <text class="jm-s" x="698" y="190">◦ location_id, use_case</text>
+      <text class="jm-s" x="698" y="205">◦ geometry (EPSG:3035)</text>
+      <path class="jm-l" d="M540 188 L686 188"/>
+
+      <rect class="jm-box" x="686" y="16" width="200" height="76" rx="3" stroke-dasharray="4 3"/>
+      <text class="jm-t" x="698" y="36">evaluation_report.xlsx</text>
+      <text class="jm-s" x="698" y="51">abgeleitet</text>
+      <text class="jm-s" x="698" y="66">◦ Wochenlastgang je Use Case</text>
+      <path class="jm-l" d="M786 92 L786 16" stroke-dasharray="4 3"/>
+    </svg>"""
+
+
+def _file_cards_html(files: list) -> list:
+    """Render one HTML card (name, rows, size, description, first eight columns) per file fact."""
+    file_cards = []
+    for f in files:
+        cols_preview = ", ".join(f'<code>{c}: {t}</code>' for c, t in f["columns"][:8])
+        more = f" … +{len(f['columns']) - 8} weitere" if len(f["columns"]) > 8 else ""
+        rows_str = f'{f["rows"]:,}' if f["rows"] is not None else "-"
+        file_cards.append(f"""<div class="file">
+  <div class="head"><h3>{f['name']}</h3>
+    <div class="facts">
+      <div>Zeilen<b>{rows_str}</b></div>
+      <div>Größe<b>{_fmt_bytes(f['size_bytes'])}</b></div>
+    </div>
+  </div>
+  <div class="desc">{f['description']}</div>
+  <div class="body">{cols_preview}{more}</div>
+</div>""")
+    return file_cards
+
+
 def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
     """Collect all facts and tables and write the dataset-structure report as one HTML file.
 
@@ -520,21 +580,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
     tiles_html = "".join(f'<div class="tile"><div class="v mono">{v}</div><div class="k">{k}</div></div>'
                           for v, k in tiles)
 
-    file_cards = []
-    for f in files:
-        cols_preview = ", ".join(f'<code>{c}: {t}</code>' for c, t in f["columns"][:8])
-        more = f" … +{len(f['columns']) - 8} weitere" if len(f["columns"]) > 8 else ""
-        rows_str = f'{f["rows"]:,}' if f["rows"] is not None else "-"
-        file_cards.append(f"""<div class="file">
-  <div class="head"><h3>{f['name']}</h3>
-    <div class="facts">
-      <div>Zeilen<b>{rows_str}</b></div>
-      <div>Größe<b>{_fmt_bytes(f['size_bytes'])}</b></div>
-    </div>
-  </div>
-  <div class="desc">{f['description']}</div>
-  <div class="body">{cols_preview}{more}</div>
-</div>""")
+    file_cards = _file_cards_html(files)
 
     loc_table_rows = "".join(
         f"<tr><td>{r.use_case}</td><td class='n mono'>{r.locations:,}</td>"
@@ -594,44 +640,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
   <code class="mono">ev_event.event_id</code> auf der einen und <code class="mono">location_id</code> auf der
   anderen Seite. <code class="mono">evaluation_report.xlsx</code> ist eine abgeleitete Aggregation aller vier.</div>
   <div class="card joinmap" style="padding:16px">
-    <svg viewBox="0 0 900 260" role="img" aria-label="Join-Diagramm der Ausgabetabellen">
-      <rect class="jm-box" x="14" y="16" width="190" height="76" rx="3"/>
-      <text class="jm-t" x="26" y="36">ev_pool</text>
-      <text class="jm-s" x="26" y="51">je simuliertem Profil</text>
-      <text class="jm-s" x="26" y="66">◦ ev_id, rs7_id, type</text>
-
-      <rect class="jm-box" x="14" y="160" width="190" height="76" rx="3"/>
-      <text class="jm-t" x="26" y="180">ev_mapping_ev_municipality</text>
-      <text class="jm-s" x="26" y="195">Fahrzeug → Gemeinde</text>
-      <text class="jm-s" x="26" y="210">◦ ev_id, ags</text>
-      <path class="jm-l" d="M108 92 L108 160"/>
-
-      <rect class="jm-box" x="340" y="16" width="200" height="76" rx="3"/>
-      <text class="jm-t" x="352" y="36">ev_event</text>
-      <text class="jm-s" x="352" y="51">je möglichem Ladeevent</text>
-      <text class="jm-s" x="352" y="66">◦ event_id, ev_id, kW</text>
-
-      <rect class="jm-box" x="340" y="140" width="200" height="96" rx="3"/>
-      <text class="jm-t" x="352" y="160">ev_mapping_event_location</text>
-      <text class="jm-s" x="352" y="175">Faktentabelle</text>
-      <text class="jm-s" x="352" y="190">◦ event_id → ev_event</text>
-      <text class="jm-s" x="352" y="205">◦ location_id → locations</text>
-      <path class="jm-l" d="M440 92 L440 140"/>
-      <path class="jm-l" d="M204 198 C270 198 300 198 340 188" stroke-dasharray="4 3"/>
-
-      <rect class="jm-box" x="686" y="140" width="200" height="96" rx="3"/>
-      <text class="jm-t" x="698" y="160">ev_charging_location</text>
-      <text class="jm-s" x="698" y="175">je geöffnetem Standort</text>
-      <text class="jm-s" x="698" y="190">◦ location_id, use_case</text>
-      <text class="jm-s" x="698" y="205">◦ geometry (EPSG:3035)</text>
-      <path class="jm-l" d="M540 188 L686 188"/>
-
-      <rect class="jm-box" x="686" y="16" width="200" height="76" rx="3" stroke-dasharray="4 3"/>
-      <text class="jm-t" x="698" y="36">evaluation_report.xlsx</text>
-      <text class="jm-s" x="698" y="51">abgeleitet</text>
-      <text class="jm-s" x="698" y="66">◦ Wochenlastgang je Use Case</text>
-      <path class="jm-l" d="M786 92 L786 16" stroke-dasharray="4 3"/>
-    </svg>
+{JOIN_DIAGRAM_SVG}
   </div>
 </section>
 

@@ -348,6 +348,25 @@ def _style_table(df: pd.DataFrame) -> str:
     return df.to_html(index=False, border=0, classes="data-table", float_format=lambda x: f"{x:,.4f}")
 
 
+REPORT_CSS = """\
+  body { font-family: Arial, Helvetica, sans-serif; margin: 2rem; color: #1a1a1a; background: #fafafa; }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; border-bottom: 1px solid #ddd; padding-bottom: 0.3rem; }
+  .meta { color: #666; font-size: 0.85rem; margin-bottom: 1.5rem; }
+  .stat-row { display: flex; gap: 1.5rem; flex-wrap: wrap; margin: 1rem 0 1.5rem; }
+  .stat { background: #fff; border: 1px solid #e2e2e2; border-radius: 6px; padding: 0.8rem 1.2rem; min-width: 160px; }
+  .stat .value { font-size: 1.4rem; font-weight: 600; }
+  .stat .label { font-size: 0.8rem; color: #666; }
+  .stat.warn .value { color: #b45309; }
+  .stat.ok .value { color: #15803d; }
+  table.data-table { border-collapse: collapse; width: 100%; background: #fff; }
+  table.data-table th, table.data-table td { border: 1px solid #e2e2e2; padding: 0.4rem 0.7rem; text-align: right; font-size: 0.9rem; }
+  table.data-table th { background: #f0f0f0; text-align: right; }
+  table.data-table th:first-child, table.data-table td:first-child { text-align: left; }
+  .note { color: #666; font-size: 0.85rem; max-width: 60rem; }
+"""
+
+
 def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
     """Run all data-quality checks and write them as one self-contained HTML report.
 
@@ -379,22 +398,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
 <meta charset="utf-8">
 <title>Datenqualitätsbericht</title>
 <style>
-  body {{ font-family: Arial, Helvetica, sans-serif; margin: 2rem; color: #1a1a1a; background: #fafafa; }}
-  h1 {{ font-size: 1.4rem; }}
-  h2 {{ font-size: 1.1rem; margin-top: 2rem; border-bottom: 1px solid #ddd; padding-bottom: 0.3rem; }}
-  .meta {{ color: #666; font-size: 0.85rem; margin-bottom: 1.5rem; }}
-  .stat-row {{ display: flex; gap: 1.5rem; flex-wrap: wrap; margin: 1rem 0 1.5rem; }}
-  .stat {{ background: #fff; border: 1px solid #e2e2e2; border-radius: 6px; padding: 0.8rem 1.2rem; min-width: 160px; }}
-  .stat .value {{ font-size: 1.4rem; font-weight: 600; }}
-  .stat .label {{ font-size: 0.8rem; color: #666; }}
-  .stat.warn .value {{ color: #b45309; }}
-  .stat.ok .value {{ color: #15803d; }}
-  table.data-table {{ border-collapse: collapse; width: 100%; background: #fff; }}
-  table.data-table th, table.data-table td {{ border: 1px solid #e2e2e2; padding: 0.4rem 0.7rem; text-align: right; font-size: 0.9rem; }}
-  table.data-table th {{ background: #f0f0f0; text-align: right; }}
-  table.data-table th:first-child, table.data-table td:first-child {{ text-align: left; }}
-  .note {{ color: #666; font-size: 0.85rem; max-width: 60rem; }}
-</style>
+{REPORT_CSS}</style>
 </head>
 <body>
 <h1>Datenqualitätsbericht</h1>
