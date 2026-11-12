@@ -16,10 +16,9 @@ import shutil
 import geopandas as gpd
 import pandas as pd
 
-import existing_infrastructure as ei
-import location_registry as lr
-import utility
-
+from r4mu_geolis import existing_infrastructure as ei
+from r4mu_geolis import location_registry as lr
+from r4mu_geolis import utility
 # Public use cases that the BNetzA register can pre-seed (home/work are private charging and not in the
 # register), and the weight column each one uses (see LAYER_CONFIG below).
 EXISTING_INFRASTRUCTURE_LAYERS = {"retail", "public_poi", "hpc_urban", "hpc_rural"}
@@ -32,7 +31,7 @@ EXISTING_INFRASTRUCTURE_WEIGHT_COLUMN = {
 
 # Layer key -> use_case tag that a previous scenario's ev_charging_location output uses for this layer's
 # locations (used to look up a layer's own prior-scenario locations in prepare_candidates()). These are the
-# output spec names (restructure_output.py translates hpc_urban/hpc_highway/public before writing), not
+# output spec names (consolidate.py translates hpc_urban/hpc_highway/public before writing), not
 # run_de.py's internal names. A wrong name here makes the use_case filter match nothing, so no existing
 # locations would be seeded for that layer.
 LAYER_KEY_TO_USE_CASE = {

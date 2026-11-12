@@ -14,8 +14,7 @@ import os
 import pathlib
 import tempfile
 
-import plots as plots
-import utility as utility
+from r4mu_geolis import utility
 import pandas as pd
 import geopandas as gpd
 import numpy as np
@@ -145,8 +144,6 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
     street_geoms = street_locations.geometry.to_numpy()
     max_distance_sq = max_distance ** 2
 
-    umverteilte_events = 0
-    zugeschlagene_punkte = 0
 
     # Reassignments are only collected in the loop and written once afterwards: assigning cell by cell into
     # Arrow-backed pandas columns rebuilds the whole column every time (quadratic). This is equivalent because
@@ -206,7 +203,6 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
             # Occupy the steps at the new location.
             occupancy_mask[new_location_id][start:end] += 1
 
-            umverteilte_events += 1
 
     if reassigned_idx:
         located_charging_events.loc[reassigned_idx, "location_id"] = reassigned_loc_id
@@ -701,11 +697,6 @@ def distribute_charging_events(
         if assigned is None and fill_existing_first:
             if additional_street_input:
                 availability_mask = np.zeros((n_locations, 2000))
-            if availability.size < 1:
-                pass
-            if start >= end:
-                pass
-
             if opened_list:
                 # Phase 2: sample POSITIONS into opened_list / opened_availability (same row order) so that
                 # one vectorised gather replaces per-candidate dict lookups, which were slower than the memmap
@@ -1410,59 +1401,3 @@ def distribute_charging_events_fill_existing_only(
     locations.index = locations.index + location_id_start
 
     return locations, events
-
-
-def poi_cluster(poi_data, max_radius, max_weight, increment):
-    """Greedily cluster POIs into circles of limited radius and weight (preprocessing only).
-
-    Starting from the first remaining point, the circle radius grows by `increment` until it reaches
-    max_radius or the summed weight of the POIs inside exceeds max_weight. All POIs inside the last
-    evaluated circle form one cluster and are removed; this repeats until no POIs are left.
-
-    Parameters
-    ----------
-    poi_data : geopandas.GeoDataFrame
-        POIs with the geometry in the first column and a numeric "weight" column (CRS in metres).
-    max_radius : float
-        Largest cluster radius, metres.
-    max_weight : float
-        Weight at which the circle stops growing.
-    increment : float
-        Radius step, metres.
-
-    Returns
-    -------
-    geopandas.GeoDataFrame
-        One row per cluster (EPSG:3035) with columns geometry (centre = first point), potential (summed
-        weight) and radius (metres).
-    """
-    coords = []
-    weights = []
-    areas = []
-    while len(poi_data):
-        radius = increment
-        weight = 0
-        # take point of first row
-        coord = poi_data.iat[0, 0]
-        condition = True
-        while condition:
-            # create radius circle around point
-            area = coord.buffer(radius)
-            # select all POI within circle
-            in_area_bool = poi_data["geometry"].within(area)
-            in_area = poi_data.loc[in_area_bool]
-            weight = in_area["weight"].sum()
-            radius += increment
-            condition = radius <= max_radius and weight <= max_weight
-
-        # calculate combined weight
-        coords.append(coord)
-        weights.append(weight)
-        areas.append(radius - increment)
-        # delete all used points from poi data
-        poi_data = poi_data.drop(in_area.index.tolist())
-
-    # create cluster geodataframe
-    result_dict = {"geometry": coords, "potential": weights, "radius": areas}
-
-    return gpd.GeoDataFrame(result_dict, crs="EPSG:3035")

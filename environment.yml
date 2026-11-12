@@ -1,11 +1,13 @@
 name: r4mu-geolis
 channels:
   - conda-forge
-  - defaults
 dependencies:
   - python=3.13
-  - scikit-learn
+  - numpy
   - pandas
-  - geopandas
   - pyarrow
+  - geopandas
+  - shapely
+  - openpyxl
+  - pytest
   - pip

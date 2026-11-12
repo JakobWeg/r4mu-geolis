@@ -10,8 +10,8 @@ OUT=results/_regress/$LABEL
 AGS="03357018 08226095 09184147 09184134"      # Gyhum, Walldorf, Unterfoehring, Oberhaching (all use cases, overflow to apartments)
 mkdir -p "$OUT"
 export PYTHONIOENCODING=utf-8
-$PY run_de.py --config_file config_DE_2037.cfg --ags $AGS --result_dir "$OUT/run" > "$OUT/run.log" 2>&1
-$PY -u restructure_output_chunked.py --result_dir "$OUT/run" \
+$PY -m r4mu_geolis run --config_file config_DE_2037.cfg --ags $AGS --result_dir "$OUT/run" > "$OUT/run.log" 2>&1
+$PY -u -m r4mu_geolis consolidate --result_dir "$OUT/run" \
     --vehicle_input_file scenario/input_vehicles_2037.xlsx --out_dir "$OUT/normalized" \
     --location_registry_path "data_DE_new/location_registry_regress_$LABEL.parquet" \
     --config_file scenario/config_DE_2037.cfg --batch_size 20 > "$OUT/consolidate.log" 2>&1

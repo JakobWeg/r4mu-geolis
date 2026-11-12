@@ -1,13 +1,13 @@
 """Build the post-consolidation data-quality report (self-contained HTML).
 
-Cross-checks the normalized tables written by restructure_output.py (ev_event,
+Cross-checks the normalized tables written by consolidate.py (ev_event,
 ev_mapping_ev_municipality, ev_mapping_event_location, ev_charging_location) for problems that do
 not surface as a crash, e.g. a charging event that was never placed at a location. The checks are:
 placement gaps per use case, zero-power events, referential integrity of location_id, battery-side
 energy balance, the is_synthetic_location flag, candidate_uid consistency, event versus location use
 case mismatches, and locations without capacity.
 
-Pipeline position: runs automatically after every consolidation (called from restructure_output.py).
+Pipeline position: runs automatically after every consolidation (called from consolidate.py).
 build_dataset_report.py reuses build_placement_gap_table() and build_zero_power_table(). The large
 mapping table (billions of rows) is only ever streamed in batches, never loaded as a whole.
 
@@ -24,9 +24,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-import run_de
-
-
+from r4mu_geolis import run_de
 def _read_columns(path: pathlib.Path, columns: list) -> pd.DataFrame:
     """Read only the given columns of a parquet file into a DataFrame."""
     return pq.read_table(path, columns=columns).to_pandas()
@@ -60,7 +58,7 @@ def build_placement_gap_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
     Notes
     -----
-    - event_id must be a dense non-negative integer counter (as assigned by restructure_output.py),
+    - event_id must be a dense non-negative integer counter (as assigned by consolidate.py),
       because the placement counts are accumulated in an array indexed by event_id.
     """
     ev = _read_columns(normalized_dir / "ev_event.parquet",
@@ -104,7 +102,7 @@ def build_zero_power_table(normalized_dir: pathlib.Path) -> pd.DataFrame:
 
     These rows come from the raw SimBEV profile with a charging_use_case tag but no charging power: a
     stop at a charging-capable site without charging, or a degenerate or clipped session.
-    restructure_output.py clears their charging_use_case, so this table reports what was cleared, not
+    consolidate.py clears their charging_use_case, so this table reports what was cleared, not
     rows that are still tagged.
 
     Parameters
@@ -170,7 +168,7 @@ def build_energy_balance_stats(normalized_dir: pathlib.Path) -> dict:
 
     The profile-level sums of chargingdemand_battery_kWh (into the battery) and consumption_kWh (out of
     the battery) should be very close. A large difference would mean that the SoC-based sign split in
-    restructure_output.py (_derive_target_event_columns) no longer balances.
+    consolidate.py (_derive_target_event_columns) no longer balances.
 
     Parameters
     ----------
@@ -215,7 +213,7 @@ def build_synthetic_location_check(normalized_dir: pathlib.Path) -> dict:
 
     Notes
     -----
-    - candidate_uid is dropped when restructure_output.py ran with --drop_candidate_uid (last year of a
+    - candidate_uid is dropped when consolidate.py ran with --drop_candidate_uid (last year of a
       scenario chain); the check is then skipped instead of failing.
     """
     loc_path = normalized_dir / "ev_charging_location.parquet"
@@ -258,7 +256,7 @@ def build_candidate_uid_integrity(normalized_dir: pathlib.Path) -> dict:
 
     Notes
     -----
-    - candidate_uid is dropped when restructure_output.py ran with --drop_candidate_uid (last year of a
+    - candidate_uid is dropped when consolidate.py ran with --drop_candidate_uid (last year of a
       scenario chain); the check is then skipped instead of failing.
     """
     loc_path = normalized_dir / "ev_charging_location.parquet"
@@ -354,7 +352,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
     Parameters
     ----------
     normalized_dir : pathlib.Path
-        Directory with the normalized parquet tables written by restructure_output.py.
+        Directory with the normalized parquet tables written by consolidate.py.
     out_path : pathlib.Path
         Target HTML file.
     """
@@ -431,7 +429,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
   Zeilen, die in den SimBEV-Rohdaten einen "location"-Wert &gt;0 Parkzeit tragen, aber
   nominal_charging_capacity_kW = 0 haben - keine echte Ladenachfrage (z.B. ein reiner Parkvorgang an einem
   Standort, der auch Laden ermöglichen würde, oder eine am Rand abgeschnittene Session). Diese Zeilen
-  behalten ihre übrigen Profildaten, aber restructure_output.py setzt ihre charging_use_case-Markierung auf
+  behalten ihre übrigen Profildaten, aber consolidate.py setzt ihre charging_use_case-Markierung auf
   leer, damit sie nicht fälschlich als unplatzierte Ladeevents erscheinen.
 </p>
 {_style_table(zero_power_table)}
@@ -456,7 +454,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
 <h2>Energiebilanz: Ladung vs. Verbrauch (batterie-seitig)</h2>
 <p class="note">
   chargingdemand_battery_kWh (in die Batterie) und consumption_kWh (aus der Batterie) sind beides batterie-seitige
-  Größen aus demselben Vorzeichen-Split (siehe restructure_output.py) - sollten bundesweit sehr nah beieinander
+  Größen aus demselben Vorzeichen-Split (siehe consolidate.py) - sollten bundesweit sehr nah beieinander
   liegen. Das ist NICHT dieselbe Größe wie die netz-seitige Energie im Auswertungs-Workbook
   (run_de.py's energy_grid_kWh) - beide unterscheiden sich bewusst um den Ladewirkungsgrad.
 </p>
@@ -479,7 +477,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
 <p class="note">
   is_synthetic_location sollte exakt für Standorte mit candidate_uid-Präfix HPC_HIGHWAY_CENTER_PREFIX oder
   SYNTHETIC_CENTER_PREFIX gesetzt sein (siehe run_de.py). Ein Mismatch &gt; 0 bedeutet, die Flag-Logik in
-  restructure_output.py deckt nicht (mehr) alle Fallback-Arten ab.
+  consolidate.py deckt nicht (mehr) alle Fallback-Arten ab.
 </p>
 {"<p class='note'>Nicht verfügbar - candidate_uid wurde für dieses Szenario-Jahr mit --drop_candidate_uid entfernt.</p>" if not synthetic_check['available'] else f'''<div class="stat-row">
   <div class="stat">

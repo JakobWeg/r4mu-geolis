@@ -1,6 +1,6 @@
 """Chunked, checkpointed consolidation of run_de.py results into the normalized output tables.
 
-Alternative driver for restructure_output.py's nationwide consolidation. The per-Gemeinde domain logic is
+Alternative driver for consolidate.py's nationwide consolidation. The per-Gemeinde domain logic is
 reused unchanged (ro.process_gemeinde) and the output format is identical; only the process architecture
 differs. The original driver runs all Gemeinden in one long-lived interpreter with a single Arrow-backed
 ParquetWriter and one ever-growing profile_registry, and long runs of it crashed at non-reproducible places
@@ -13,8 +13,8 @@ The state that must survive between batches (running id offsets, profile_registr
 checkpointed to disk. After the last batch, the per-batch shards are merged into the final files by
 run_orchestrator(). Re-running the same command resumes at the first batch without a .done marker.
 
-Usage (same required args as restructure_output.py, plus --batch_size):
-    python restructure_output_chunked.py --result_dir results/_DE_2037_merged \\
+Usage (same required args as consolidate.py, plus --batch_size):
+    python consolidate_chunked.py --result_dir results/_DE_2037_merged \\
         --vehicle_input_file scenario/input_vehicles_2037.xlsx \\
         --out_dir results/normalized_DE_2037_v4 \\
         --location_registry_path data_DE/location_registry.parquet \\
@@ -37,11 +37,10 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import location_registry as lr
-import restructure_output as ro
-import utility
-import vehicle_input as vi
-
+from r4mu_geolis import location_registry as lr
+from r4mu_geolis import consolidate as ro
+from r4mu_geolis import utility
+from r4mu_geolis import vehicle_input as vi
 MAX_BATCH_RETRIES = 6  # attempts per batch before the orchestrator gives up
 
 
@@ -343,7 +342,7 @@ def run_orchestrator(args):
             print(f"--- launching batch {batch_index}/{len(batches) - 1} (attempt {attempt}) ---", flush=True)
             t0 = time.monotonic()
             proc = subprocess.run(
-                [sys.executable, "-u", __file__,
+                [sys.executable, "-u", "-m", "r4mu_geolis.consolidate_chunked",
                  "--worker",
                  "--batch_index", str(batch_index),
                  "--checkpoint_dir", str(checkpoint_dir),
@@ -450,7 +449,7 @@ def run_orchestrator(args):
         "n_distinct_evs": int(offsets["ev"]),
         "n_event_rows": int(offsets["event"]),
         "n_locations": int(final_n_locations) if final_n_locations is not None else int(offsets["location"]),
-        "consolidation_method": "restructure_output_chunked.py (batched/checkpointed)",
+        "consolidation_method": "consolidate_chunked.py (batched/checkpointed)",
     }
     with open(out_dir / "metadata_geolis_run.json", "w") as f:
         json.dump(geolis_metadata, f, indent=2, default=str)

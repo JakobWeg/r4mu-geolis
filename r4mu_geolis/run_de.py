@@ -4,7 +4,7 @@ For every Gemeinde (AGS) the script samples vehicles and their charging events f
 driving profiles (``vehicle_input``), loads the prepared candidate locations of that Gemeinde
 (``data_de_candidates``) and runs the placement logic of ``use_case.py`` (home, work, hpc, retail, public,
 depot). Gemeinden are processed in parallel with a ``multiprocessing.Pool``. The raw per-Gemeinde output is
-consolidated afterwards by ``restructure_output.py``. ``__main__.py`` remains the entry point of the
+consolidated afterwards by ``consolidate.py``. ``__main__.py`` remains the entry point of the
 single-region scenarios with pre-simulated time series.
 
 Usage:
@@ -61,16 +61,15 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 
-import data_de_candidates as dc
-import existing_infrastructure as ei
-import municipality_boundaries as mb
-import use_case as uc
-import use_case_helpers as uc_helpers
-import vehicle_input as vi
-import utility
-
+from r4mu_geolis import data_de_candidates as dc
+from r4mu_geolis import existing_infrastructure as ei
+from r4mu_geolis import municipality_boundaries as mb
+from r4mu_geolis import use_case as uc
+from r4mu_geolis import use_case_helpers as uc_helpers
+from r4mu_geolis import vehicle_input as vi
+from r4mu_geolis import utility
 # candidate_uid prefix of the synthetic hpc_highway candidate at the Gemeinde's representative point (see
-# _synthetic_center_candidate). restructure_output.py imports this constant to flag synthetic locations. Kept
+# _synthetic_center_candidate). consolidate.py imports this constant to flag synthetic locations. Kept
 # separate from SYNTHETIC_CENTER_PREFIX: this exact string is stored in the candidate_uids of earlier scenario
 # years, and changing it would break the carry-forward lookup of later years (see location_registry.py).
 HPC_HIGHWAY_CENTER_PREFIX = "hpc_highway_center_"
@@ -713,7 +712,7 @@ def main():
 
     Notes
     -----
-    - The nationwide merge of per-Gemeinde outputs is not done here; ``restructure_output.py`` reads the
+    - The nationwide merge of per-Gemeinde outputs is not done here; ``consolidate.py`` reads the
       ``gemeinden/`` directory, so do not delete it before that step.
     - Without ``--result_dir`` a new ``results/_DE_<timestamp>`` directory with ``metadata.json`` is created.
     """
@@ -815,7 +814,7 @@ def main():
         #   while the others idle.
         # - They must be spaced out: if all workers grab a megacity at the same time, memory runs out (each
         #   samples as many pool files as it has vehicles).
-        # The order does not affect results or ids (restructure_output.py re-sorts by AGS).
+        # The order does not affect results or ids (consolidate.py re-sorts by AGS).
         by_demand_desc = sorted(ags_list, key=lambda a: demand_per_ags.get(a, 0), reverse=True)
         # Fixed number of "large" Gemeinden to space out, not scaled by n_workers: it depends on the
         # nationwide demand distribution (hundreds of Gemeinden above 10k vehicles in later scenario years).
@@ -860,7 +859,7 @@ def main():
     result_summary = pd.DataFrame(rows)
     result_summary.to_csv(result_dir / "result_summary_DE.csv", index=False)
 
-    # gemeinden/ is intentionally kept: restructure_output.py reads the raw per-Gemeinde output from it.
+    # gemeinden/ is intentionally kept: consolidate.py reads the raw per-Gemeinde output from it.
     # Delete it yourself after the consolidation to free disk space.
 
 

@@ -1,7 +1,7 @@
 """Build the nationwide evaluation report (Excel workbook) from consolidated results.
 
 Input is a completed run_de.py result directory plus the normalized tables written by
-restructure_output.py (results/normalized_DE/). The workbook has these sheets:
+consolidate.py (results/normalized_DE/). The workbook has these sheets:
 
   RS7_Zusammenfassung - charging points, energy (per year and per day) and installed power per
                         RegioStaR7 type x use case, plus Germany total (from result_summary_DE.csv,
@@ -17,7 +17,7 @@ The power curve is an upper bound, not a load measurement: the real draw of a se
 battery approaches full SoC.
 
 Only meant to run when ``[analysis] run_evaluation = true`` in config_DE.cfg (checked by
-run_de.py / restructure_output.py); this module holds the implementation and can also be run
+run_de.py / consolidate.py); this module holds the implementation and can also be run
 standalone for re-runs and testing.
 
 Usage:
@@ -36,8 +36,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from openpyxl.chart import LineChart, Reference
 
-import vehicle_input as vi
-from summarize_by_rs7 import RS7_CODE, build_summary, SIMULATED_DAYS
+from r4mu_geolis.reports.summarize_by_rs7 import RS7_CODE, build_summary
 
 # One representative week, chosen away from the year boundaries to avoid New Year's Day and partial-week
 # effects. 96 time steps per day (15 min each).
@@ -253,7 +252,7 @@ def write_report(result_dir: pathlib.Path, normalized_dir: pathlib.Path, vehicle
     result_dir : pathlib.Path
         run_de.py result directory containing result_summary_DE.csv.
     normalized_dir : pathlib.Path
-        Directory with the normalized parquet tables written by restructure_output.py.
+        Directory with the normalized parquet tables written by consolidate.py.
     vehicle_input_file : str
         Vehicle input workbook mapping each AGS to its RegioStaR7 type.
     out_path : pathlib.Path

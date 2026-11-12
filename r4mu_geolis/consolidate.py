@@ -7,10 +7,10 @@ ev_count_municipality) plus metadata_geolis_run.json and, optionally, the three 
 Profiles are deduplicated: ev_id identifies a distinct SimBEV driving profile, not a sampled vehicle,
 so one ev_id (and its events) is shared by many vehicle instances and many Gemeinden (m:n).
 Nothing is simulated again, so the nationwide result can be rebuilt from existing run_de.py output.
-Entry points: main() (CLI) and process_gemeinde() (one Gemeinde, also used by restructure_output_chunked.py).
+Entry points: main() (CLI) and process_gemeinde() (one Gemeinde, also used by consolidate_chunked.py).
 
 Usage:
-    python restructure_output.py --result_dir results/_DE_26-08-25_122428 \
+    python consolidate.py --result_dir results/_DE_26-08-25_122428 \
         --vehicle_input_file scenario/input_vehicles_2024.xlsx --out_dir results/normalized
 """
 import argparse
@@ -31,11 +31,9 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import location_registry as lr
-import run_de
-import vehicle_input as vi
-
-
+from r4mu_geolis import location_registry as lr
+from r4mu_geolis import run_de
+from r4mu_geolis import vehicle_input as vi
 class _ProcessMemoryCountersEx(ctypes.Structure):
     """ctypes mirror of the Win32 PROCESS_MEMORY_COUNTERS_EX structure (used by _self_memory_mb)."""
     _fields_ = [
@@ -113,7 +111,7 @@ USE_CASE_SPEC_NAMES = {
 }
 
 # Raw SimBEV columns of the vehicle-profile table (vp) that ev_event needs. vehicle_input.py's
-# load_and_tag_profile() renames the source CSV's "energy_grid" to "energy". The raw timestamp and
+# vehicle_input._tag_profile() renames the source CSV's "energy_grid" to "energy". The raw timestamp and
 # use_case columns have no reader in the pipeline and are not kept (ev_event has tens of millions of rows).
 
 # Every vp column that process_gemeinde reads, either on the full vp or only on the per-Gemeinde "sub"
@@ -672,7 +670,7 @@ def main():
     profile_registry = {}  # source_file -> {"ev_id", "event_id_start"} - see process_gemeinde()
 
     # The encoding/dtype constants (ROW_GROUP_SIZE, EV_EVENT_ENCODING, MAPPING_EVENT_LOC_ENCODING,
-    # FLUSH_ROWS) live at module level so restructure_output_chunked.py can reuse them.
+    # FLUSH_ROWS) live at module level so consolidate_chunked.py can reuse them.
 
     class Writer:
         """Append batches of DataFrames to one Parquet file with a fixed schema."""
@@ -873,16 +871,16 @@ def main():
 
     run_evaluation = cfg.getboolean("analysis", "run_evaluation", fallback=False) if cfg.has_section("analysis") else False
     if run_evaluation:
-        import build_evaluation_report as ber
+        from r4mu_geolis.reports import build_evaluation_report as ber
         ber.write_report(result_dir, out_dir, args.vehicle_input_file, out_dir / "evaluation_report.xlsx")
 
     # Always built, independent of run_evaluation: the referential-integrity check (does every charging
     # event have a location?) is cheap compared to the consolidation and catches regressions early.
-    import build_data_quality_report as bdq
+    from r4mu_geolis.reports import build_data_quality_report as bdq
     bdq.write_report(out_dir, out_dir / "data_quality_report.html")
 
     # Structural overview of the six output tables (schemas, use-case/geo breakdowns, weekly load profile).
-    import build_dataset_report as bdr
+    from r4mu_geolis.reports import build_dataset_report as bdr
     bdr.write_report(out_dir, out_dir / "dataset_report.html")
 
 

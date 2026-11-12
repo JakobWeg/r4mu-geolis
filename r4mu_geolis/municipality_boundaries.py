@@ -13,8 +13,7 @@ import urllib.request
 import zipfile
 
 import geopandas as gpd
-import utility
-
+from r4mu_geolis import utility
 VG250_URL = "https://daten.gdz.bkg.bund.de/produkte/vg/vg250_ebenen_0101/aktuell/vg250_01-01.utm32s.gpkg.ebenen.zip"
 VG250_LAYER = "vg250_gem"
 TARGET_CRS = 3035

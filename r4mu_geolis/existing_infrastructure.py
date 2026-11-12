@@ -14,8 +14,7 @@ import pathlib
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-import utility
-
+from r4mu_geolis import utility
 TARGET_CRS = 3035  # ETRS89 / LAEA Europe (metres), same CRS as the candidate layers
 MATCH_RADIUS_M = 50  # max distance (m) between a facility and a candidate to count as matched
 RETAIL_PREFERENCE_RATIO = 2.0  # slow facility goes to retail only if retail is this much closer than street

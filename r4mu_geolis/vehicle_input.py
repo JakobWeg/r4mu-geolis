@@ -4,7 +4,7 @@ Reads the vehicle counts per Gemeinde from input_vehicles_<year>.xlsx, indexes t
 (base_..._simbev_run/<RegioStaR7 type>/<car_type>_NNNNN_events.csv), converts the pool once to Parquet,
 draws pool profiles for each Gemeinde (sample_vehicles) and builds that Gemeinde's charging-event and
 vehicle-profile tables (build_charging_events_for_gemeinde). Used by run_de.py; the vehicle_profiles output
-is consolidated later by restructure_output.py.
+is consolidated later by consolidate.py.
 """
 import multiprocessing as mp
 import os
@@ -14,8 +14,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
-import utility
-
+from r4mu_geolis import utility
 # Long RegioStaR7-Typ labels of the input Excel file -> short codes used as pool folder names and in
 # SimBEV's regions.csv.
 REGIOSTAR7_LABELS = {
@@ -211,7 +210,7 @@ def _convert_pool_file(paths: tuple) -> None:
         return
     profile = pd.read_csv(csv_path)
     # 0-based row position within the original profile file, taken before any row filtering.
-    # restructure_output.py derives event_id as event_id_start + pos_in_profile, which only stays correct
+    # consolidate.py derives event_id as event_id_start + pos_in_profile, which only stays correct
     # for instances that keep a subset of rows (see build_charging_events_for_gemeinde) if it is stored here.
     profile["pos_in_profile"] = np.arange(len(profile), dtype=np.int32)
     profile = profile.rename(columns={"energy_grid": "energy"})
@@ -296,34 +295,17 @@ def _tag_profile(profile: pd.DataFrame, vehicle: dict) -> pd.DataFrame:
     profile["car_type"] = vehicle["car_type"]
     profile["vehicle_id"] = vehicle["vehicle_id"]
     profile["Type"] = "Commercial" if vehicle["car_type"] in COMMERCIAL_CAR_TYPES else "Private"
-    # source_file identifies the pool profile (not the vehicle instance); it lets restructure_output.py
+    # source_file identifies the pool profile (not the vehicle instance); it lets consolidate.py
     # store the events of each distinct profile once instead of once per vehicle drawing it.
     profile["source_file"] = str(vehicle["source_file"])
     return profile
-
-
-def load_and_tag_profile(vehicle: dict) -> pd.DataFrame:
-    """Load the pool profile of one sampled vehicle and tag it with vehicle and type metadata.
-
-    Parameters
-    ----------
-    vehicle : dict
-        Element of sample_vehicles()' result (vehicle_id, car_type, source_file).
-
-    Returns
-    -------
-    pandas.DataFrame
-        The profile rows plus columns car_type, vehicle_id, Type and source_file, in the schema expected by
-        the use_case.py pipeline (energy, Type, car_type, vehicle_id).
-    """
-    return _tag_profile(_load_raw_profile(vehicle["source_file"]), vehicle)
 
 
 def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
     """Build the charging-event and vehicle-profile tables of one Gemeinde from its sampled vehicles.
 
     Instances that draw the same source file are handled together. The first instance (the
-    "representative") keeps all rows of the profile, driving legs included, because restructure_output.py
+    "representative") keeps all rows of the profile, driving legs included, because consolidate.py
     needs one full profile to write ev_event the first time it sees it. Every other instance keeps only its
     charging rows (or one fallback row if the profile has no charging event), since its driving legs are
     identical to the representative's. This keeps the size proportional to the number of distinct profiles
@@ -367,7 +349,7 @@ def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
         # cannot serialize.
         sf_str = str(sf)
 
-        # The representative (first instance drawing this file; must match restructure_output.py's own
+        # The representative (first instance drawing this file; must match consolidate.py's own
         # "first occurrence" pick) keeps every row.
         representative = vlist[0]
         rep_block = raw.copy()
@@ -382,7 +364,7 @@ def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
             continue
         part = raw.loc[raw["station_charging_capacity"] != 0]
         if part.empty:
-            # No charging event all year: keep one row per instance so that restructure_output.py's
+            # No charging event all year: keep one row per instance so that consolidate.py's
             # drop_duplicates("vehicle_id") still counts the instance (ev_mapping_ev_municipality).
             part = raw.iloc[[0]]
         k = len(part)
@@ -406,7 +388,7 @@ def build_charging_events_for_gemeinde(ags: str, vehicles: list) -> tuple:
         charging_events["charging_use_case"].notna(), charging_events["use_case"]
     )
     # Gemeinde-local sequential int, used only as a merge/isin key within this Gemeinde's processing; the
-    # global event_id of the output is assigned later in restructure_output.py. Built vectorized because
+    # global event_id of the output is assigned later in consolidate.py. Built vectorized because
     # per-row string formatting is too slow for megacities.
     charging_events["event_id"] = np.arange(len(charging_events), dtype=np.int64)
     charging_events = charging_events.reset_index(drop=True)

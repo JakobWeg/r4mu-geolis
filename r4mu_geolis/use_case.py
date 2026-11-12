@@ -9,12 +9,11 @@ The functions are called per Gemeinde (or per region) by the pipeline scripts (e
 All functions return ``(charging_points, energy_kWh, installed_power_kW)`` as integers; retail() and work()
 return additional elements in the multi-use scenarios (see their docstrings).
 """
-import utility as utility
+from r4mu_geolis import utility
 import pandas as pd
 import geopandas as gpd
 import numpy as np
-import math
-import use_case_helpers as uc_helpers
+from r4mu_geolis import use_case_helpers as uc_helpers
 import heapq
 
 # Fixed stream marker for retail()'s own random generator.
@@ -97,7 +96,6 @@ def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_co
         located_charging_events_gdf = gpd.GeoDataFrame(
             located_charging_events, geometry="geometry"
         )
-        located_charging_events_gdf.to_crs(3035)
 
         located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf["assigned_location"].astype(int))
         charging_locations_hpc["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations_hpc.index).astype(int))
@@ -182,14 +180,14 @@ def public(
         if uc_dict["multi_use_group"] == ['Private', 'Commercial']:
             charging_events = charging_locations_public_after_multi_use
         else:
-            charging_events_commerical = charging_locations_public_after_multi_use.reset_index(drop=True)
+            charging_events_commercial = charging_locations_public_after_multi_use.reset_index(drop=True)
 
             charging_events_private = uc_dict["charging_event"].loc[
                 (uc_dict["charging_event"]["charging_use_case"] == "street")
                 & (uc_dict["charging_event"]["Type"] == "Private")
                 ]
 
-            charging_events = pd.concat([charging_events_private, charging_events_commerical], ignore_index=True)
+            charging_events = pd.concat([charging_events_private, charging_events_commercial], ignore_index=True)
     else:
         charging_events = charging_events_public.reset_index()
 
@@ -349,8 +347,6 @@ def public(
         else:
             in_region = in_region_not_home_street
 
-        fill_existing_only = bool(uc_dict["additional_public_input"])
-
         (
             charging_locations_public_home,
             located_charging_events_public_home,
@@ -416,7 +412,6 @@ def public(
         located_charging_events_gdf = gpd.GeoDataFrame(
             located_charging_events, geometry="geometry"
         )
-        located_charging_events_gdf.to_crs(3035)
 
         # Generate ids and reduce columns
         located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[
@@ -443,10 +438,8 @@ def public(
 
         charging_locations = charging_locations[charging_locations["charging_points"] != 0]
 
-        postprocessing = True
-        if postprocessing:
-            charging_locations, located_charging_events = uc_helpers.postprocess_public_demands(charging_locations,
-            located_charging_events_gdf)
+        charging_locations, located_charging_events = uc_helpers.postprocess_public_demands(
+            charging_locations, located_charging_events_gdf)
         charging_locations = charging_locations.drop(columns=["seed_installed_kw"], errors="ignore")
 
     charging_locations = charging_locations[charging_locations["charging_points"] != 0]
@@ -681,7 +674,6 @@ def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weigh
         .reset_index()
     )
 
-    charging_events = charging_events
 
     charging_events['office'] = np.random.choice([True, False], size=len(charging_events),
                                                  p=[uc_dict["share_office_parking"],
@@ -785,11 +777,9 @@ def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weigh
         charging_locations_work, left_on="assigned_location", right_on="index"
     )
     uc_helpers.check_event_loss("work", _n_events_before_merge, len(located_charging_events), uc_dict)
-    located_charging_events = located_charging_events
     located_charging_events_gdf = gpd.GeoDataFrame(
         located_charging_events, geometry="geometry"
     )
-    located_charging_events_gdf.set_crs(3035)
     located_charging_events_gdf = located_charging_events_gdf.rename(columns={"office_x": "office"})
 
     # Generate ids and reduce columns
@@ -964,11 +954,9 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
         charging_locations_retail, left_on="assigned_location", right_on="index"
     )
     uc_helpers.check_event_loss("retail", _n_events_before_merge, len(located_charging_events), uc_dict)
-    located_charging_events = located_charging_events
     located_charging_events_gdf = gpd.GeoDataFrame(
         located_charging_events, geometry="geometry"
     )
-    located_charging_events_gdf.set_crs(3035)
 
     # Generate ids and reduce columns
     located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[
@@ -1049,11 +1037,9 @@ def depot(depot_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
     )
     uc_helpers.check_event_loss("depot", _n_events_before_merge, len(located_charging_events), uc_dict)
 
-    located_charging_events = located_charging_events
     located_charging_events_gdf = gpd.GeoDataFrame(
         located_charging_events, geometry="geometry"
     )
-    located_charging_events_gdf.set_crs(3035, allow_override=True)
 
     # Generate ids and reduce columns
     located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[

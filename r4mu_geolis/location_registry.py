@@ -10,7 +10,6 @@ Keeps charging locations consistent across separate run_de.py invocations. Two p
   A location placed in an earlier scenario keeps its global location_id in later ones; only new locations
   get new ids.
 """
-import os
 import pathlib
 import re
 
@@ -18,9 +17,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 
-import utility
-
-
+from r4mu_geolis import utility
 # Registry keys have the form "<use_case>::<candidate_uid>". Both the internal use case names (public,
 # hpc_urban, hpc_highway) and the output spec names are accepted. candidate_uids consist only of letters,
 # digits and underscores, so any other character indicates a corrupted key.

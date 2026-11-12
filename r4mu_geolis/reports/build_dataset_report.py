@@ -1,6 +1,6 @@
 """Build a self-contained HTML "dataset structure" report for one consolidated scenario output directory.
 
-The report describes the tables written by restructure_output.py (ev_pool, ev_mapping_ev_municipality,
+The report describes the tables written by consolidate.py (ev_pool, ev_mapping_ev_municipality,
 ev_event, ev_mapping_event_location, ev_charging_location, ev_count_municipality) and the derived
 evaluation_report.xlsx: schema, row counts and sizes, a join diagram, charging locations per use case,
 events per location, the sampled fleet per RegioStaR7 type, vehicles per Bundesland, the weekly
@@ -363,7 +363,7 @@ def build_checks(normalized_dir: pathlib.Path) -> list:
         ``(level, title, detail_html)`` with level in {"ok", "warn", "info"}. The placement check is "ok"
         if less than 0.5 % of the expected placements are missing, otherwise "warn".
     """
-    import build_data_quality_report as bdq
+    from r4mu_geolis.reports import build_data_quality_report as bdq
     checks = []
     try:
         gap = bdq.build_placement_gap_table(normalized_dir)
@@ -381,7 +381,7 @@ def build_checks(normalized_dir: pathlib.Path) -> list:
         n = int(zero["n_rows"].sum()) if len(zero) else 0
         checks.append(("info", f"{n:,} 0-kW-Zeilen ausgeschlossen",
                         "Zeilen mit Parkzeit &gt;0 aber nominal_charging_capacity_kW=0 wurden nicht als "
-                        "Ladeevent markiert (siehe restructure_output.py)."))
+                        "Ladeevent markiert (siehe consolidate.py)."))
     except Exception as e:
         checks.append(("info", "0-kW-Check nicht verfügbar", str(e)))
     return checks

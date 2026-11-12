@@ -19,9 +19,8 @@ import pathlib
 
 import pandas as pd
 
-import vehicle_input as vi
-
-# Official BBSR RegioStaR7 codes/labels (see restructure_output.py).
+from r4mu_geolis import vehicle_input as vi
+# Official BBSR RegioStaR7 codes/labels (see consolidate.py).
 RS7_CODE = {
     "SR_Metro": (71, "Metropolen"),
     "SR_Gross": (72, "Regiopolen und Großstädte"),
@@ -33,8 +32,8 @@ RS7_CODE = {
 }
 
 # Maps run_de.py's internal use-case names to the spec names used in the consolidated tables.
-# Duplicated from restructure_output.py (USE_CASE_SPEC_NAMES) rather than imported, to avoid a circular
-# import (restructure_output.py imports build_evaluation_report.py, which imports this module). Keep both
+# Duplicated from consolidate.py (USE_CASE_SPEC_NAMES) rather than imported, to avoid a circular
+# import (consolidate.py imports build_evaluation_report.py, which imports this module). Keep both
 # in sync so all sheets of the workbook share one vocabulary.
 USE_CASE_SPEC_NAMES = {
     "hpc_urban": "urban_fast",
