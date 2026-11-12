@@ -50,7 +50,7 @@ REGIOSTAR7_COLUMN = "RegioStaR7-Typ"
 GEMEINDE_COLUMN = "Gemeindename"
 
 
-def load_municipality_demand(xlsx_path: pathlib.Path, vehicle_classes: list = None) -> pd.DataFrame:
+def load_municipality_demand(xlsx_path: pathlib.Path, vehicle_classes: list | None = None) -> pd.DataFrame:
     """Read the vehicle demand Excel file into a long-format table.
 
     Parameters
@@ -185,7 +185,7 @@ def sample_vehicles(ags: str, regiostar7: str, demand_df: pd.DataFrame, pool_ind
     return vehicles
 
 
-def _pool_cache_dir(pool_dir) -> pathlib.Path:
+def _pool_cache_dir(pool_dir: str | pathlib.Path) -> pathlib.Path:
     """Return the Parquet cache directory next to the pool directory (<pool name>_parquet_cache)."""
     pool_dir = pathlib.Path(pool_dir)
     return pool_dir.parent / (pool_dir.name + "_parquet_cache")
@@ -228,7 +228,7 @@ def _convert_pool_file(paths: tuple) -> None:
     utility.replace_with_retry(tmp_path, cache_path)
 
 
-def prepare_pool_cache(pool_dir, index: dict, n_workers: int = None) -> dict:
+def prepare_pool_cache(pool_dir: str | pathlib.Path, index: dict, n_workers: int | None = None) -> dict:
     """Convert all pool CSVs of an index to Parquet (one-time) and return an index pointing at the cache.
 
     Sampling with replacement draws the same few thousand profiles again and again, in every Gemeinde and
@@ -276,7 +276,7 @@ def prepare_pool_cache(pool_dir, index: dict, n_workers: int = None) -> dict:
     return new_index
 
 
-def _load_raw_profile(source_file) -> pd.DataFrame:
+def _load_raw_profile(source_file: str | pathlib.Path) -> pd.DataFrame:
     """Read one cached pool profile without vehicle-instance tags (car_type, vehicle_id, Type).
 
     Rename, numeric coercion and pos_in_profile were already applied by _convert_pool_file(). Kept separate

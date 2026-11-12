@@ -33,7 +33,7 @@ from r4mu_geolis import vehicle_input as vi
 MAX_UNUSED_LOCATIONS = 100  # tolerated (as a warning) before the check fails
 
 
-def verify(year, out_dir: pathlib.Path, raw_dir: pathlib.Path = None) -> list:
+def verify(year: str | int, out_dir: pathlib.Path, raw_dir: pathlib.Path | None = None) -> list:
     """Run all checks and return the list of problems (empty if the year is complete).
 
     Parameters

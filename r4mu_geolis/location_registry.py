@@ -12,6 +12,7 @@ Keeps charging locations consistent across separate run_de.py invocations. Two p
 """
 import pathlib
 import re
+from collections.abc import Iterable
 
 import geopandas as gpd
 import numpy as np
@@ -27,7 +28,7 @@ KEY_USE_CASES = ("home_detached", "home_apartment", "work", "retail", "depot", "
 _KEY_PATTERN = re.compile(r"^(?:" + "|".join(KEY_USE_CASES) + r")::[A-Za-z0-9_]+$")
 
 
-def validate_registry_keys(keys, where: str) -> None:
+def validate_registry_keys(keys: Iterable[str], where: str) -> None:
     """Raise ValueError if any registry key is malformed.
 
     A corrupted key (e.g. a flipped bit in 'home_apartme~t::...') that reached disk would make the real key
@@ -151,7 +152,7 @@ class LocationRegistry:
     - New ids continue after the largest registered location_id.
     """
 
-    def __init__(self, path):
+    def __init__(self, path: str | pathlib.Path) -> None:
         self.path = pathlib.Path(path)
         if self.path.is_file():
             self._table = pd.read_parquet(self.path)

@@ -63,7 +63,7 @@ if sys.platform == "win32":
     _PSAPI.GetProcessMemoryInfo.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCountersEx), ctypes.wintypes.DWORD]
 
 
-def _self_memory_mb():
+def _self_memory_mb() -> tuple[float | None, float | None]:
     """Return this process's own working set and private bytes in MB (``(None, None)`` outside Windows).
 
     Queries GetProcessMemoryInfo from inside the process, because external monitoring tools were
@@ -312,7 +312,7 @@ def _read_vehicle_profiles(vehicle_profile_path: pathlib.Path) -> pd.DataFrame:
 
 
 def _register_vehicle_profiles(vp: pd.DataFrame, rs7_code: int, offsets: dict, profile_registry: dict,
-                               eta_cp: float):
+                               eta_cp: float) -> tuple:
     """Resolve each vehicle to its pool profile and build the rows of profiles seen for the first time.
 
     Parameters
@@ -412,7 +412,7 @@ def _register_vehicle_profiles(vp: pd.DataFrame, rs7_code: int, offsets: dict, p
 
 
 def _read_gemeinde_locations(gemeinde_dir: pathlib.Path, vp: pd.DataFrame, registry: "lr.LocationRegistry",
-                             offsets: dict):
+                             offsets: dict) -> tuple:
     """Read the Gemeinde's charging locations and assign their global location ids.
 
     Parameters
@@ -612,7 +612,7 @@ def _map_events_to_locations(vp: pd.DataFrame, profile_registry: dict, offsets: 
 
 def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path: pathlib.Path,
                       rs7_code: int, offsets: dict, registry: "lr.LocationRegistry", profile_registry: dict,
-                      eta_cp: float):
+                      eta_cp: float) -> tuple:
     """Build one Gemeinde's rows for the five per-Gemeinde output tables.
 
     Reads the Gemeinde's vehicle-profile table and charging-location files, resolves each vehicle to
@@ -693,7 +693,7 @@ def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path:
     return ev_pool_rows, ev_mapping_muni_rows, ev_charging_location_rows, ev_event_rows, ev_mapping_event_loc_rows
 
 
-def _parse_args(argv=None) -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line of the consolidation (see :func:`main` for the arguments)."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)
@@ -730,11 +730,11 @@ def _read_eta_cp(config_file: str) -> float:
 class _BatchWriter:
     """Append batches of DataFrames to one Parquet file with a fixed schema."""
 
-    def __init__(self, path, encoding):
+    def __init__(self, path: pathlib.Path, encoding: dict) -> None:
         """Store the target path and the ParquetWriter encoding kwargs; the file opens on first flush."""
         self.path, self.encoding, self.handle = path, encoding, None
 
-    def flush(self, frames):
+    def flush(self, frames: list) -> None:
         """Concatenate the buffered frames, write them as row groups and empty the list in place."""
         if not frames:
             return
@@ -752,13 +752,13 @@ class _BatchWriter:
         self.handle.write_table(table, row_group_size=ROW_GROUP_SIZE)
         frames.clear()
 
-    def close(self):
+    def close(self) -> None:
         """Close the underlying ParquetWriter if one was opened."""
         if self.handle is not None:
             self.handle.close()
 
 
-def _write_small_tables(ev_pool_batches: list, mapping_muni_batches: list, out_dir: pathlib.Path):
+def _write_small_tables(ev_pool_batches: list, mapping_muni_batches: list, out_dir: pathlib.Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Write ev_pool and ev_mapping_ev_municipality; return both concatenated tables."""
     ev_pool_all = pd.concat(ev_pool_batches, ignore_index=True)
     pq.write_table(pa.Table.from_pandas(ev_pool_all, preserve_index=False), out_dir / "ev_pool.parquet",
@@ -772,7 +772,7 @@ def _write_small_tables(ev_pool_batches: list, mapping_muni_batches: list, out_d
     return ev_pool_all, mapping_muni_all
 
 
-def write_locations(location_batches: list, out_dir: pathlib.Path, drop_candidate_uid: bool):
+def write_locations(location_batches: list, out_dir: pathlib.Path, drop_candidate_uid: bool) -> int | None:
     """Write ev_charging_location from the per-Gemeinde location rows; return the final number of locations.
 
     Returns None if there are no location rows. Duplicated location ids (a real-world candidate matched by
@@ -830,7 +830,7 @@ def write_count_municipality(mapping_muni_all: pd.DataFrame, ev_pool_all: pd.Dat
     ev_count_municipality.to_parquet(out_dir / "ev_count_municipality.parquet", engine="pyarrow", index=False)
 
 
-def load_run_config(config_file) -> "cp.ConfigParser":
+def load_run_config(config_file: str | pathlib.Path) -> "cp.ConfigParser":
     """Read the run config, which supplies the metadata and the report switches.
 
     Raises
@@ -852,8 +852,8 @@ def load_run_config(config_file) -> "cp.ConfigParser":
 
 
 def write_metadata(cfg: "cp.ConfigParser", args: argparse.Namespace, registry_path: pathlib.Path,
-                   result_dir: pathlib.Path, out_dir: pathlib.Path, offsets: dict, final_n_locations,
-                   extra: dict = None) -> None:
+                   result_dir: pathlib.Path, out_dir: pathlib.Path, offsets: dict, final_n_locations: int | None,
+                   extra: dict | None = None) -> None:
     """Write ``metadata_geolis_run.json`` and copy ``metadata_simbev_run.json`` from the SimBEV pool run.
 
     ``extra`` entries are appended to the metadata.
@@ -911,7 +911,7 @@ def _build_reports(cfg: "cp.ConfigParser", args: argparse.Namespace, result_dir:
     bdr.write_report(out_dir, out_dir / "dataset_report.html")
 
 
-def main():
+def main() -> None:
     """Run the full consolidation from the command line and write all output tables.
 
     Command-line arguments (see ``--help`` of each): ``--result_dir`` (run_de.py result directory),

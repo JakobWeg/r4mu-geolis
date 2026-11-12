@@ -22,7 +22,7 @@ RETAIL_RNG_STREAM = 1
 WORK_OFFICE_RNG_STREAM = 2
 
 
-def _stream_rng(uc_dict, stream: int) -> np.random.Generator:
+def _stream_rng(uc_dict: dict, stream: int) -> np.random.Generator:
     """Own generator for one purpose: seeded with ``(seed, ags, stream)``, or ``seed`` alone without an AGS.
 
     The stream marker keeps the sequences of different purposes apart, and the generator does not depend on
@@ -33,13 +33,13 @@ def _stream_rng(uc_dict, stream: int) -> np.random.Generator:
     return np.random.default_rng(uc_dict["seed"])
 
 
-def _events_of_use_case(uc_dict, charging_use_case: str) -> pd.DataFrame:
+def _events_of_use_case(uc_dict: dict, charging_use_case: str) -> pd.DataFrame:
     """Return the events with the given ``charging_use_case`` (index reset into an "index" column)."""
     all_events = uc_dict["charging_event"]
     return all_events.loc[all_events["charging_use_case"] == charging_use_case].reset_index()
 
 
-def _multi_use_street_events(uc_dict) -> pd.DataFrame:
+def _multi_use_street_events(uc_dict: dict) -> pd.DataFrame:
     """Return the street events of the multi-use group (index reset into an "index" column).
 
     Membership is tested with a Python set and np.fromiter instead of .isin(), which has no fast path on
@@ -56,7 +56,7 @@ def _multi_use_street_events(uc_dict) -> pd.DataFrame:
     return charging_events_street.reset_index()
 
 
-def _join_events_to_locations(uc_id: str, locations: gpd.GeoDataFrame, located_events: pd.DataFrame, uc_dict):
+def _join_events_to_locations(uc_id: str, locations: gpd.GeoDataFrame, located_events: pd.DataFrame, uc_dict: dict) -> tuple[pd.DataFrame, gpd.GeoDataFrame]:
     """Attach the location attributes to the placed events and generate the location ids.
 
     ``locations`` is modified in place (columns "index" and "location_id" are added). Events whose location
@@ -78,7 +78,7 @@ def _join_events_to_locations(uc_id: str, locations: gpd.GeoDataFrame, located_e
     return merged, events_gdf
 
 
-def _save_use_case(uc_id: str, charging_locations: gpd.GeoDataFrame, events_gdf: gpd.GeoDataFrame, uc_dict):
+def _save_use_case(uc_id: str, charging_locations: gpd.GeoDataFrame, events_gdf: gpd.GeoDataFrame, uc_dict: dict) -> pd.DataFrame:
     """Drop locations without charging points, save locations and events, and return the kept locations."""
     charging_locations = charging_locations[charging_locations["charging_points"] != 0]
     utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
@@ -91,13 +91,13 @@ def _installed_power(charging_locations: pd.DataFrame) -> int:
     return int((charging_locations["average_charging_capacity"] * charging_locations["charging_points"]).sum())
 
 
-def _summary(charging_locations: pd.DataFrame, energy) -> tuple:
+def _summary(charging_locations: pd.DataFrame, energy: float) -> tuple:
     """Return ``(charging_points, energy_kWh, installed_power_kW)`` of the saved locations."""
     return int(charging_locations["charging_points"].sum()), int(energy), _installed_power(charging_locations)
 
 
-def _distribute_home_events(home_data, charging_events, uc_dict, simulation_steps, existing_points_column=None,
-                            existing_capacity_column=None, label=None):
+def _distribute_home_events(home_data: gpd.GeoDataFrame, charging_events: pd.DataFrame, uc_dict: dict, simulation_steps: int, existing_points_column: str | None = None,
+                            existing_capacity_column: str | None = None, label: str | None = None) -> tuple:
     """Event-wise placement of home events (no vehicle column); ``label`` is accepted but unused."""
     return uc_helpers.distribute_charging_events(
         home_data, charging_events, weight_column="weight", simulation_steps=simulation_steps,
@@ -106,7 +106,7 @@ def _distribute_home_events(home_data, charging_events, uc_dict, simulation_step
     )
 
 
-def _place_work_multi_use(work_data, office_data, charging_events, uc_dict, weight_column, simulation_steps):
+def _place_work_multi_use(work_data: gpd.GeoDataFrame, office_data: gpd.GeoDataFrame, charging_events: pd.DataFrame, uc_dict: dict, weight_column: str, simulation_steps: int) -> tuple:
     """Multi-use scenario for work: place work events on office and other work candidates, then street events.
 
     ``charging_events`` carries the random ``office`` flag. Street events of the multi-use group are offered
@@ -175,9 +175,9 @@ def _place_work_multi_use(work_data, office_data, charging_events, uc_dict, weig
     return charging_locations_work, located_charging_events, charging_events_public_no_multi_use_possible
 
 
-def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_column="weight",
-        charging_use_case="urban_fast", exclude_shopping=True, simulation_steps=2000,
-        existing_points_column=None, existing_capacity_column=None):
+def hpc(hpc_data: gpd.GeoDataFrame, uc_dict: dict, timestep: int = 15, uc_id: str = "hpc", weight_column: str = "weight",
+        charging_use_case: str = "urban_fast", exclude_shopping: bool = True, simulation_steps: int = 2000,
+        existing_points_column: str | None = None, existing_capacity_column: str | None = None) -> tuple[int, int, int]:
     """Place the fast-charging (HPC) events of one use case onto HPC candidate locations.
 
     Selects the events with ``charging_use_case == charging_use_case`` (optionally without those parked at
@@ -242,7 +242,7 @@ def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_co
     charging_locations = _save_use_case(uc_id, charging_locations, located_charging_events_gdf, uc_dict)
     return _summary(charging_locations, charging_events["energy"].sum())
 
-def _street_events(uc_dict, events_after_multi_use: pd.DataFrame = None) -> pd.DataFrame:
+def _street_events(uc_dict: dict, events_after_multi_use: pd.DataFrame | None = None) -> pd.DataFrame:
     """Return the street events that ``public()`` has to place.
 
     Without the multi-use concept these are all events with ``charging_use_case == "street"``. With it, the
@@ -260,8 +260,8 @@ def _street_events(uc_dict, events_after_multi_use: pd.DataFrame = None) -> pd.D
     return pd.concat([private, commercial], ignore_index=True)
 
 
-def _public_candidates(poi: gpd.GeoDataFrame, home_street: gpd.GeoDataFrame, existing_points_column,
-                       existing_capacity_column) -> gpd.GeoDataFrame:
+def _public_candidates(poi: gpd.GeoDataFrame, home_street: gpd.GeoDataFrame, existing_points_column: str | None,
+                       existing_capacity_column: str | None) -> gpd.GeoDataFrame:
     """Combine the POI and home-street candidates into one layer with a ``mode`` column.
 
     ``mode`` is "not_home_street" for POIs and "home_street" for residential buildings. Existing-infrastructure
@@ -288,8 +288,8 @@ def _public_candidates(poi: gpd.GeoDataFrame, home_street: gpd.GeoDataFrame, exi
     return pd.concat([home, poi], ignore_index=True)
 
 
-def _place_street_population(candidates, events, mode, simulation_steps, rng, existing_points_column,
-                             existing_capacity_column):
+def _place_street_population(candidates: gpd.GeoDataFrame, events: pd.DataFrame, mode: str, simulation_steps: int, rng: np.random.Generator, existing_points_column: str | None,
+                             existing_capacity_column: str | None) -> tuple:
     """Distribute one street event population over its candidates and tag locations and events with ``mode``."""
     locations, located_events = uc_helpers.distribute_charging_events(
         candidates, events, weight_column="weight", simulation_steps=simulation_steps, rng=rng,
@@ -303,12 +303,12 @@ def _place_street_population(candidates, events, mode, simulation_steps, rng, ex
 def public(
     public_data_not_home_street: gpd.GeoDataFrame,
     public_data_home_street: gpd.GeoDataFrame,
-    uc_dict,
-    charging_locations_public_after_multi_use: pd.DataFrame = None,
-    simulation_steps=2000,
-    existing_points_column=None,
-    existing_capacity_column=None,
-):
+    uc_dict: dict,
+    charging_locations_public_after_multi_use: pd.DataFrame | None = None,
+    simulation_steps: int = 2000,
+    existing_points_column: str | None = None,
+    existing_capacity_column: str | None = None,
+) -> tuple[int, int, int]:
     """Place the public street-charging events ("street" use case) onto public charging locations.
 
     The events are split into home-street events (parked at "home") and all other street events. Each part is
@@ -396,15 +396,15 @@ def public(
     return _summary(charging_locations, charging_events["energy"].sum())
 
 
-def home(home_data: gpd.GeoDataFrame, uc_dict, mode, simulation_steps=2000, vehicle_column=None,
-         existing_points_column=None, existing_capacity_column=None, label=None,
+def home(home_data: gpd.GeoDataFrame, uc_dict: dict, mode: str, simulation_steps: int = 2000, vehicle_column: str | None = None,
+         existing_points_column: str | None = None, existing_capacity_column: str | None = None, label: str | None = None,
          # Reuse of a newly opened home location is rare (a household does not share another household's
          # wallbox), so a small search cap bounds the cost once opened_list grows toward the vehicle count.
-         max_reuse_candidates=200,
+         max_reuse_candidates: int = 200,
          # home_detached only: hard limit of charging points per one-/two-family-house address. Vehicles that
          # find no address below the limit are handed over via uc_dict["home_detached_overflow"] and placed by
          # the home_apartment call that runs afterwards (the pipeline runs detached first when this is set).
-         max_points_per_address=None):
+         max_points_per_address: int | None = None) -> tuple:
     """Place home-charging events onto residential buildings.
 
     ``mode="apartment"`` places the "home_apartment" events (plus any overflow left by a preceding
@@ -502,11 +502,11 @@ def home(home_data: gpd.GeoDataFrame, uc_dict, mode, simulation_steps=2000, vehi
     energy = charging_events["energy"].sum() - overflow_energy
     return _summary(charging_locations, energy)
 
-def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weight", simulation_steps=2000, vehicle_column=None,
-         existing_points_column=None, existing_capacity_column=None, label=None,
+def work(work_data: gpd.GeoDataFrame, uc_dict: dict, office_data: gpd.GeoDataFrame | None = None, timestep: int = 15, weight_column: str = "weight", simulation_steps: int = 2000, vehicle_column: str | None = None,
+         existing_points_column: str | None = None, existing_capacity_column: str | None = None, label: str | None = None,
          # Unlike home charging, work charging has genuine reuse (employees share a charging point across
          # days/shifts), so a larger reuse search pays off here.
-         max_reuse_candidates=1_000):
+         max_reuse_candidates: int = 1_000) -> tuple:
     """Place workplace-charging events ("work" use case) onto workplace candidates.
 
     In the standard case all "work" events are placed on ``work_data`` (per vehicle if ``vehicle_column`` is
@@ -623,8 +623,8 @@ def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weigh
             _installed_power(charging_locations_not_office),
             charging_events_public_no_multi_use_possible)
 
-def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
-           existing_points_column=None, existing_capacity_column=None):
+def retail(retail_data: gpd.GeoDataFrame, uc_dict: dict, simulation_steps: int = 2000,
+           existing_points_column: str | None = None, existing_capacity_column: str | None = None) -> tuple:
     """Place retail-charging events onto retail candidate locations (shops, supermarkets, ...).
 
     Events are the "retail" use case plus the "urban_fast" events parked at "shopping" locations (these are
@@ -744,8 +744,8 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
         return (*summary, charging_events_public_no_multi_use_possible)
     return summary
 
-def depot(depot_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
-          existing_points_column=None, existing_capacity_column=None):
+def depot(depot_data: gpd.GeoDataFrame, uc_dict: dict, simulation_steps: int = 2000,
+          existing_points_column: str | None = None, existing_capacity_column: str | None = None) -> tuple[int, int, int]:
     """Place depot-charging events (vehicles charging at their depot) onto depot candidates.
 
     All events with ``charging_use_case == "depot"`` are distributed over ``depot_data`` weighted by its

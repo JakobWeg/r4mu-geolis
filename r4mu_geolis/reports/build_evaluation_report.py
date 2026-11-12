@@ -240,7 +240,7 @@ def build_load_curve(normalized_dir: pathlib.Path) -> pd.DataFrame:
     return power_curve, count_curve
 
 
-def write_report(result_dir: pathlib.Path, normalized_dir: pathlib.Path, vehicle_input_file: str, out_path: pathlib.Path):
+def write_report(result_dir: pathlib.Path, normalized_dir: pathlib.Path, vehicle_input_file: str, out_path: pathlib.Path) -> None:
     """Build all tables and write them as the evaluation workbook, including a line chart.
 
     Sheets written: RS7_Zusammenfassung, Kennzahlen (table A at the top, table B below it),
@@ -291,7 +291,7 @@ def write_report(result_dir: pathlib.Path, normalized_dir: pathlib.Path, vehicle
     print(f"--- wrote {out_path} ---")
 
 
-def main():
+def main() -> None:
     """Parse the command line and write the evaluation workbook."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)

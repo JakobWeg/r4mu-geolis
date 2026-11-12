@@ -128,7 +128,7 @@ def build_summary(result_dir: pathlib.Path, vehicle_input_file: str) -> pd.DataF
     return result
 
 
-def main():
+def main() -> None:
     """Parse the command line, build the summary and write it as .xlsx (sheet "Ladeinfrastruktur") or CSV."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)

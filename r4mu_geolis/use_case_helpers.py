@@ -28,7 +28,7 @@ from r4mu_geolis import utility
 _AVAILABILITY_SCRATCH_DIR = None
 
 
-def set_availability_scratch_dir(path):
+def set_availability_scratch_dir(path: str | None) -> None:
     """Set the directory used for memmap-backed availability matrices (None = in-memory arrays).
 
     Parameters
@@ -42,7 +42,7 @@ def set_availability_scratch_dir(path):
         os.makedirs(path, exist_ok=True)
 
 
-def _new_availability_array(n_locations, simulation_steps, dtype):
+def _new_availability_array(n_locations: int, simulation_steps: int, dtype: type | np.dtype) -> np.ndarray:
     """Allocate a zero-filled availability matrix, memmap-backed if a scratch dir is configured.
 
     Windows keeps the hot pages of a memmap in physical RAM like ordinary memory, so performance is
@@ -102,7 +102,7 @@ def _occupancy_per_location(charging_locations: gpd.GeoDataFrame, located_chargi
 
 
 def _reassign_home_street_events(home_events: gpd.GeoDataFrame, street_locations: gpd.GeoDataFrame,
-                                 occupancy_mask: dict, max_distance: float):
+                                 occupancy_mask: dict, max_distance: float) -> tuple[list, list, list]:
     """Find a free street location within ``max_distance`` for every home_street event.
 
     The nearest street location with a free charging point for the event's whole time window wins. The
@@ -228,7 +228,7 @@ def _resize_locations(charging_locations: gpd.GeoDataFrame, located_charging_eve
     return charging_locations
 
 
-def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_charging_events: gpd.GeoDataFrame):
+def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_charging_events: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
     """Move home_street events onto nearby street locations and resize all locations.
 
     Every event with mode "home_street" is reassigned to the nearest street location within 1000 m
@@ -278,7 +278,7 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
     return charging_locations, located_charging_events
 
 
-def park_time_limitation(charging_events, data_dict, charging_use_case):
+def park_time_limitation(charging_events: pd.DataFrame, data_dict: dict, charging_use_case: str) -> pd.DataFrame:
     """Shorten the parking (charging) time of events of one use case that fall into a daytime limit window.
 
     Within the daily window [charging_time_limit_start, charging_time_limit_end) the part of a stay that
@@ -380,7 +380,7 @@ def park_time_limitation(charging_events, data_dict, charging_use_case):
     return df.drop(columns=['original_event_time'])
 
 
-def check_event_loss(uc_id, n_before, n_after, uc_dict):
+def check_event_loss(uc_id: str, n_before: int, n_after: int, uc_dict: dict) -> None:
     """Warn, and leave a marker file, if merging events with their assigned locations dropped events.
 
     distribute_charging_events() assigns NaN to events when a Gemeinde has no candidate location for the
@@ -412,7 +412,7 @@ def check_event_loss(uc_id, n_before, n_after, uc_dict):
         pass
 
 
-def get_id(use_case_id, location_id):
+def get_id(use_case_id: str, location_id: pd.Series) -> np.ndarray:
     """Build integer location ids by prefixing each location id with a one-digit use case code.
 
     Parameters
@@ -452,7 +452,7 @@ def get_id(use_case_id, location_id):
     return ids.values.astype(int)
 
 
-def peak_power_per_location(assigned, starts, ends, capacities, n_locations):
+def peak_power_per_location(assigned: np.ndarray, starts: np.ndarray, ends: np.ndarray, capacities: np.ndarray, n_locations: int) -> np.ndarray:
     """Return the peak over time of the summed nominal charging power of simultaneous events per location.
 
     Events occupy half-open windows [start, end). One sweep over the sorted start/end times of all placed
@@ -495,7 +495,7 @@ def peak_power_per_location(assigned, starts, ends, capacities, n_locations):
     return out
 
 
-def installed_capacity_from_peak(charging_points, seed_points, seed_capacity, peak_power):
+def installed_capacity_from_peak(charging_points: np.ndarray, seed_points: np.ndarray, seed_capacity: np.ndarray, peak_power: np.ndarray) -> np.ndarray:
     """Return the mean power per charging point such that charging_points * mean equals the installed power.
 
     Installed power is the peak simultaneous nominal power of the location's events, but never less than
@@ -551,7 +551,7 @@ def _draw_probabilities(locations: gpd.GeoDataFrame, weight_column: str) -> np.n
     return np.full(len(locations), 1.0 / len(locations))
 
 
-def _seed_arrays(locations: gpd.GeoDataFrame, existing_points_column, existing_capacity_column):
+def _seed_arrays(locations: gpd.GeoDataFrame, existing_points_column: str | None, existing_capacity_column: str | None):
     """Return the seeded ``(charging_points, average_charging_capacity)`` arrays of the candidates.
 
     They come from the given columns (real infrastructure or the previous scenario year, see
@@ -583,7 +583,7 @@ class _Progress:
     Console writes across a nationwide run are a measurable cost, hence the coarse step.
     """
 
-    def __init__(self, n_groups: int, label: str):
+    def __init__(self, n_groups: int, label: str) -> None:
         self.n_groups = n_groups
         self.label = label
         self.step = max(1, n_groups // 8)
@@ -609,7 +609,7 @@ class _CappedDraw:
     is at the limit, the unrestricted draw is used and counted in ``n_fallbacks``.
     """
 
-    def __init__(self, probabilities: np.ndarray, charging_points: np.ndarray, limit: int):
+    def __init__(self, probabilities: np.ndarray, charging_points: np.ndarray, limit: int) -> None:
         self.probabilities = probabilities
         self.limit = limit
         self.has_room = charging_points < limit
@@ -742,17 +742,17 @@ def distribute_charging_events(
     weight_column: str,
     simulation_steps: int,
     fill_existing_first: bool = True,
-    rng: np.random.Generator = None,
+    rng: np.random.Generator | None = None,
     fill_existing_only: bool = False,
-    availability_mask: np.array = None,
+    availability_mask: np.ndarray | None = None,
     flexibility_multi_use: int = 0,
     return_mask: bool = False,
     seed: int = 1,
     location_id_start: int = 0,
-    existing_points_column: str = None,
-    existing_capacity_column: str = None,
+    existing_points_column: str | None = None,
+    existing_capacity_column: str | None = None,
     max_reuse_search: int = 5_000,
-):
+) -> tuple:
     """Assign every event to a candidate location, opening charging points where needed.
 
     Per event the algorithm tries, in this order:
@@ -964,16 +964,16 @@ def distribute_charging_events_per_vehicle(
     weight_column: str,
     simulation_steps: int,
     vehicle_column: str,
-    rng: np.random.Generator = None,
+    rng: np.random.Generator | None = None,
     return_mask: bool = False,
     location_id_start: int = 0,
     max_reuse_candidates: int = 20_000,
     max_existing_search: int = 10_000,
-    existing_points_column: str = None,
-    existing_capacity_column: str = None,
-    label: str = None,
-    max_points_per_location: int = None,
-):
+    existing_points_column: str | None = None,
+    existing_capacity_column: str | None = None,
+    label: str | None = None,
+    max_points_per_location: int | None = None,
+) -> tuple:
     """Assign one location per vehicle: all events of a vehicle share the same location.
 
     Same idea as distribute_charging_events (fill_existing_first=True), but the location is chosen once per
@@ -1179,15 +1179,15 @@ def distribute_charging_events_household_capped(
     events: pd.DataFrame,
     weight_column: str,
     vehicle_column: str,
-    household_column: str = None,
-    rng: np.random.Generator = None,
+    household_column: str | None = None,
+    rng: np.random.Generator | None = None,
     location_id_start: int = 0,
-    existing_points_column: str = None,
-    existing_capacity_column: str = None,
-    label: str = None,
-    max_points_per_address: int = None,
+    existing_points_column: str | None = None,
+    existing_capacity_column: str | None = None,
+    label: str | None = None,
+    max_points_per_address: int | None = None,
     return_overflow: bool = False,
-):
+) -> tuple:
     """Place home_detached vehicles on addresses without time-window checks, capped by household count.
 
     Unlike distribute_charging_events_per_vehicle there is no availability matrix. A detached-house
@@ -1367,10 +1367,10 @@ def distribute_charging_events_fill_existing_only(
     weight_column: str,
     simulation_steps: int,
     max_shift_steps: int = 0,
-    rng: np.random.Generator = None,
-    availability_mask: np.array = None,
+    rng: np.random.Generator | None = None,
+    availability_mask: np.ndarray | None = None,
     location_id_start: int = 0
-):
+) -> tuple[gpd.GeoDataFrame, pd.DataFrame]:
     """Assign events to the first existing location with a free charging point; never opens new points.
 
     Events that find no free point are left unassigned (NaN). If max_shift_steps > 0, an event that does

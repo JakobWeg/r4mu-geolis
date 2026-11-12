@@ -10,7 +10,7 @@ import time
 import geopandas as gpd
 
 
-def replace_with_retry(src, dst, attempts=60, delay=1.0):
+def replace_with_retry(src: str | os.PathLike, dst: str | os.PathLike, attempts: int = 60, delay: float = 1.0) -> None:
     """Rename ``src`` to ``dst`` with ``os.replace``, retrying on ``PermissionError``.
 
     On Windows a just-written file or directory is often held open for a moment by a virus scanner or
@@ -38,7 +38,7 @@ def replace_with_retry(src, dst, attempts=60, delay=1.0):
             time.sleep(delay)
 
 
-def safe_print(*args, **kwargs):
+def safe_print(*args, **kwargs) -> None:
     """Call ``print`` and silently ignore ``OSError``.
 
     Worker processes started via multiprocessing on Windows can inherit a stdout handle that is not a valid
@@ -57,7 +57,7 @@ def safe_print(*args, **kwargs):
         pass
 
 
-def save(data: gpd.GeoDataFrame, uc, dataset_name, uc_dict):
+def save(data: gpd.GeoDataFrame, uc: str, dataset_name: str, uc_dict: dict) -> None:
     """Write a result table of one use case to ``uc_dict["result_dir"]``.
 
     The file name is ``output_<uc>_<dataset_name>.<ext>``. The index is reset in place first. A CSV file is

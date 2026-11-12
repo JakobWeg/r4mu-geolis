@@ -12,6 +12,7 @@ nationwide has to be pickled into each worker process under Windows' multiproces
 """
 import pathlib
 import shutil
+from collections.abc import Iterable
 
 import geopandas as gpd
 import pandas as pd
@@ -76,7 +77,7 @@ def _to_representative_points(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf
 
 
-def load_layer(data_dir, layer_key: str) -> gpd.GeoDataFrame:
+def load_layer(data_dir: str | pathlib.Path, layer_key: str) -> gpd.GeoDataFrame:
     """Load one candidate layer from data_dir as point geometries with weight and candidate_uid.
 
     Parameters
@@ -115,8 +116,8 @@ def assign_ags(gdf: gpd.GeoDataFrame, municipalities: gpd.GeoDataFrame) -> gpd.G
     return joined.drop(columns=["index_right"])
 
 
-def prepare_candidates(data_dir, prepared_dir, municipalities: gpd.GeoDataFrame, layer_keys,
-                        existing_infrastructure_path=None, previous_scenario_dir=None) -> None:
+def prepare_candidates(data_dir: str | pathlib.Path, prepared_dir: str | pathlib.Path, municipalities: gpd.GeoDataFrame, layer_keys: Iterable[str],
+                        existing_infrastructure_path: str | pathlib.Path | None = None, previous_scenario_dir: str | pathlib.Path | None = None) -> None:
     """Prepare the candidate layers as Parquet datasets partitioned by AGS.
 
     Each layer is loaded, optionally pre-seeded, spatially joined to the Gemeinden and written to
@@ -234,7 +235,7 @@ def prepare_candidates(data_dir, prepared_dir, municipalities: gpd.GeoDataFrame,
         utility.safe_print(f"--- '{layer_key}': {len(df)}/{len(gdf)} candidates matched, written to {layer_dir} ---")
 
 
-def load_candidates(prepared_dir, layer_key: str, ags: str) -> gpd.GeoDataFrame:
+def load_candidates(prepared_dir: str | pathlib.Path, layer_key: str, ags: str) -> gpd.GeoDataFrame:
     """Read one Gemeinde's candidates of one layer from the prepared dataset.
 
     Parameters

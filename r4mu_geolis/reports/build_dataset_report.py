@@ -17,6 +17,7 @@ Usage:
 import argparse
 import datetime
 import pathlib
+from collections.abc import Sequence
 
 import numpy as np
 import openpyxl
@@ -259,7 +260,7 @@ def build_weekly_load(normalized_dir: pathlib.Path) -> pd.DataFrame:
     return df
 
 
-def _svg_bar_chart(labels, values, width=860, height=220, color="var(--accent)") -> str:
+def _svg_bar_chart(labels: Sequence[str], values: Sequence[float], width: int = 860, height: int = 220, color: str = "var(--accent)") -> str:
     """Render a simple bar chart as inline SVG (bar height proportional to value, tooltip per bar).
 
     Parameters
@@ -299,7 +300,7 @@ def _svg_bar_chart(labels, values, width=860, height=220, color="var(--accent)")
             + axis + "".join(bars) + "".join(ticks) + "</svg>")
 
 
-def _svg_line_chart(df: pd.DataFrame, use_cases: list, width=900, height=280) -> str:
+def _svg_line_chart(df: pd.DataFrame, use_cases: list, width: int = 900, height: int = 280) -> str:
     """Render one line per use case over a week as inline SVG, with day ticks and a colour legend.
 
     Parameters
@@ -718,7 +719,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
     out_path.write_text(html, encoding="utf-8")
 
 
-def main():
+def main() -> None:
     """Parse the command line and write the dataset report."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--normalized_dir", required=True)

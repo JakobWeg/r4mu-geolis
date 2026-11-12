@@ -540,7 +540,7 @@ def write_report(normalized_dir: pathlib.Path, out_path: pathlib.Path) -> None:
     out_path.write_text(html, encoding="utf-8")
 
 
-def main():
+def main() -> None:
     """Parse the command line and write the data-quality report."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--normalized_dir", required=True)

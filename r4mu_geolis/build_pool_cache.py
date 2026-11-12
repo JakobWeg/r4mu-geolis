@@ -12,7 +12,7 @@ import time
 from r4mu_geolis import vehicle_input as vi
 
 
-def build(pool_dirs) -> None:
+def build(pool_dirs: list[str | pathlib.Path]) -> None:
     """Index every pool directory and write its Parquet cache, printing progress."""
     for pool_dir in pool_dirs:
         pool_dir = pathlib.Path(pool_dir)

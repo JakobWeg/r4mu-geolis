@@ -55,6 +55,7 @@ import shutil
 import time
 import traceback
 import warnings
+from collections.abc import Callable
 from datetime import datetime
 
 import geopandas as gpd
@@ -134,7 +135,7 @@ USE_CASE_LAYERS = {
 }
 
 
-def parse_config(config_path) -> dict:
+def parse_config(config_path: str | pathlib.Path) -> dict:
     """Read the DE-wide config file and return its settings as a flat dictionary.
 
     Parameters
@@ -250,8 +251,8 @@ def active_layers(config: dict) -> list:
 _WORKER = {}
 
 
-def _init_worker(config, demand_df, pool_index, prepared_dir, result_dir, synthetic_center,
-                  megacity_ags=frozenset(), megacity_semaphore=None):
+def _init_worker(config: dict, demand_df: pd.DataFrame, pool_index: dict, prepared_dir: str | pathlib.Path, result_dir: str | pathlib.Path, synthetic_center: dict,
+                  megacity_ags: frozenset[str] = frozenset(), megacity_semaphore: "mp.synchronize.Semaphore | None" = None) -> None:
     """Pool initializer: store the shared run data in ``_WORKER`` and set up the worker's scratch directory.
 
     Parameters
@@ -374,7 +375,7 @@ def _base_uc_dict(config: dict, ags: str, charging_events: pd.DataFrame, gemeind
     }
 
 
-def _run_use_case(ags: str, uc_name: str, fn, *args, **kwargs) -> dict:
+def _run_use_case(ags: str, uc_name: str, fn: Callable, *args, **kwargs) -> dict:
     """Call one ``use_case.py`` function and log instead of raise on failure.
 
     A failing use case does not lose the other results of the Gemeinde. On failure a warning is issued and a
@@ -438,7 +439,7 @@ class _GemeindeRun:
         "energy_grid_kWh", "installed_power"}``.
     """
 
-    def __init__(self, ags: str, config: dict, prepared_dir: pathlib.Path, uc_dict: dict):
+    def __init__(self, ags: str, config: dict, prepared_dir: pathlib.Path, uc_dict: dict) -> None:
         self.ags = ags
         self.config = config
         self.prepared_dir = prepared_dir
@@ -460,7 +461,7 @@ class _GemeindeRun:
             candidates = _synthetic_center_candidate(self.ags, synthetic_layer or layer)
         return candidates
 
-    def _run(self, summary_key: str, fn, *args, **kwargs):
+    def _run(self, summary_key: str, fn: Callable, *args, **kwargs):
         """Run one use case function and record its (points, energy, power) result under ``summary_key``.
 
         Returns the raw result of the use case (None if it failed or placed nothing).
@@ -603,7 +604,7 @@ def _write_vehicle_profiles(ags: str, charging_events: pd.DataFrame, full_profil
                               row_group_size=200_000)
 
 
-def process_gemeinde(ags: str):
+def process_gemeinde(ags: str) -> tuple[str, dict]:
     """Process one Gemeinde in a pool worker; never raise, and throttle megacities.
 
     Wraps :func:`_process_gemeinde` so that one Gemeinde with bad upstream data (e.g. a malformed string in
@@ -652,7 +653,7 @@ def process_gemeinde(ags: str):
                     pass
 
 
-def _process_gemeinde(ags: str):
+def _process_gemeinde(ags: str) -> tuple[str, dict]:
     """Sample vehicles for one Gemeinde, run all enabled use cases and write vehicle profiles.
 
     Steps: sample vehicles and build charging events, optionally limit the parking time of "street" events,
@@ -745,7 +746,7 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
-def _build_synthetic_center(municipalities: gpd.GeoDataFrame, previous_scenario_dir) -> dict:
+def _build_synthetic_center(municipalities: gpd.GeoDataFrame, previous_scenario_dir: str | None) -> dict:
     """Build the data for the synthetic fallback candidates, handed to every worker via ``_init_worker``.
 
     Parameters
@@ -787,7 +788,7 @@ def _build_synthetic_center(municipalities: gpd.GeoDataFrame, previous_scenario_
     return synthetic_center
 
 
-def _open_result_dir(result_dir_arg, config: dict) -> pathlib.Path:
+def _open_result_dir(result_dir_arg: str | None, config: dict) -> pathlib.Path:
     """Return the results directory: the given one, or a new ``results/_DE_<timestamp>`` with ``metadata.json``."""
     if result_dir_arg:
         result_dir = pathlib.Path(result_dir_arg)
@@ -841,7 +842,7 @@ def _write_result_summary(all_results: dict, result_dir: pathlib.Path) -> None:
     result_summary.to_csv(result_dir / "result_summary_DE.csv", index=False)
 
 
-def main():
+def main() -> None:
     """Run the DE-wide allocation: parse arguments, prepare inputs, process all Gemeinden in a pool.
 
     Steps: read the config; make sure the VG250 boundaries exist; load the vehicle demand and the SimBEV

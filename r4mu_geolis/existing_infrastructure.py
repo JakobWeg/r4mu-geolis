@@ -24,7 +24,7 @@ RETAIL_PREFERENCE_RATIO = 2.0  # slow facility goes to retail only if retail is 
 REGISTER_HEADER_ROW = 10  # zero-based header row of the BNetzA Excel export
 
 
-def convert_register_to_gpkg(xlsx_path, gpkg_path) -> pathlib.Path:
+def convert_register_to_gpkg(xlsx_path: str | pathlib.Path, gpkg_path: str | pathlib.Path) -> pathlib.Path:
     """Convert the BNetzA Excel export to a GeoPackage (one-time, no-op if it already exists).
 
     Only facilities with Status "In Betrieb" are kept. The GeoPackage is much faster to read than the Excel
@@ -74,7 +74,7 @@ def convert_register_to_gpkg(xlsx_path, gpkg_path) -> pathlib.Path:
     return gpkg_path
 
 
-def convert_zenodo_register_to_gpkg(zenodo_dir, gpkg_path) -> pathlib.Path:
+def convert_zenodo_register_to_gpkg(zenodo_dir: str | pathlib.Path, gpkg_path: str | pathlib.Path) -> pathlib.Path:
     """Convert the Zenodo "FAIR Charging Station data package" to a GeoPackage (one-time, no-op if it exists).
 
     The package (DOI 10.5281/zenodo.14587399) holds the BNetzA register as of 2024-12-01. It is converted to
@@ -134,12 +134,12 @@ def convert_zenodo_register_to_gpkg(zenodo_dir, gpkg_path) -> pathlib.Path:
     return gpkg_path
 
 
-def load_existing_infrastructure(gpkg_path) -> gpd.GeoDataFrame:
+def load_existing_infrastructure(gpkg_path: str | pathlib.Path) -> gpd.GeoDataFrame:
     """Read the existing-infrastructure GeoPackage written by one of the convert_*_to_gpkg() functions."""
     return gpd.read_file(gpkg_path)
 
 
-def _nearest_match(points: gpd.GeoDataFrame, candidates: gpd.GeoDataFrame):
+def _nearest_match(points: gpd.GeoDataFrame, candidates: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray]:
     """Find the nearest candidate for each point.
 
     Parameters

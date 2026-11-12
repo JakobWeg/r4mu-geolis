@@ -49,13 +49,13 @@ def _atomic_write_text(path: pathlib.Path, text: str) -> None:
     utility.replace_with_retry(tmp, path)
 
 
-def _state_paths(checkpoint_dir: pathlib.Path, batch_index: int):
+def _state_paths(checkpoint_dir: pathlib.Path, batch_index: int) -> tuple[pathlib.Path, pathlib.Path]:
     """Return the (offsets.json, profile_registry.parquet) snapshot paths of a batch."""
     stem = f"state_{batch_index:05d}"
     return checkpoint_dir / f"{stem}_offsets.json", checkpoint_dir / f"{stem}_profile_registry.parquet"
 
 
-def _load_state(checkpoint_dir: pathlib.Path, before_batch: int):
+def _load_state(checkpoint_dir: pathlib.Path, before_batch: int) -> tuple[dict, dict]:
     """Load the state a batch starts from, i.e. the snapshot saved after batch before_batch - 1.
 
     There is one snapshot per batch (state_<NNNNN>_*) instead of one mutable "latest" file, so a retry of
@@ -106,7 +106,7 @@ def _load_state(checkpoint_dir: pathlib.Path, before_batch: int):
     return offsets, profile_registry
 
 
-def _save_state(checkpoint_dir: pathlib.Path, offsets: dict, profile_registry: dict, batch_index: int):
+def _save_state(checkpoint_dir: pathlib.Path, offsets: dict, profile_registry: dict, batch_index: int) -> None:
     """Write the state snapshot after batch_index (atomic writes, see _load_state).
 
     The profile registry goes first and the offsets file last, so that an existing offsets file marks a
@@ -151,7 +151,7 @@ def _batch_shard_paths(checkpoint_dir: pathlib.Path, batch_index: int) -> dict:
     }
 
 
-def run_worker(args):
+def run_worker(args: argparse.Namespace) -> None:
     """Process one batch of Gemeinden in this process and write its shards, state and done marker.
 
     Runs as the --worker subprocess started by run_orchestrator(). It loads the batch's AGS list from
@@ -250,7 +250,7 @@ def run_worker(args):
           f"offsets={offsets}) ---", flush=True)
 
 
-def _stream_merge_parquet(shard_files: list, out_path: pathlib.Path, encoding: dict = None):
+def _stream_merge_parquet(shard_files: list, out_path: pathlib.Path, encoding: dict | None = None) -> None:
     """Concatenate Parquet shards into one file, one record batch in memory at a time.
 
     Unlike pd.concat of all shards, memory use does not depend on the number or size of the shards. Empty
@@ -285,7 +285,7 @@ def _stream_merge_parquet(shard_files: list, out_path: pathlib.Path, encoding: d
         pq.write_table(pf.read(), out_path, **encoding)
 
 
-def _run_batches(args, batches: list, checkpoint_dir: pathlib.Path) -> None:
+def _run_batches(args: argparse.Namespace, batches: list, checkpoint_dir: pathlib.Path) -> None:
     """Run every batch without a done marker in a worker subprocess, retrying failed batches.
 
     Raises
@@ -323,7 +323,7 @@ def _run_batches(args, batches: list, checkpoint_dir: pathlib.Path) -> None:
                     f"this same command - already-completed batches are skipped automatically.")
 
 
-def _merge_shards(args, batches: list, checkpoint_dir: pathlib.Path, out_dir: pathlib.Path):
+def _merge_shards(args: argparse.Namespace, batches: list, checkpoint_dir: pathlib.Path, out_dir: pathlib.Path) -> int | None:
     """Merge the shards of all batches into the final output tables.
 
     Returns
@@ -358,7 +358,7 @@ def _merge_shards(args, batches: list, checkpoint_dir: pathlib.Path, out_dir: pa
     return final_n_locations
 
 
-def run_orchestrator(args):
+def run_orchestrator(args: argparse.Namespace) -> None:
     """Run all batches in worker subprocesses, then merge the shards into the final output.
 
     Gemeinden are the sub-directories of <result_dir>/gemeinden, sorted by AGS and split into batches of
@@ -422,7 +422,7 @@ def run_orchestrator(args):
     print("--- consolidation complete ---", flush=True)
 
 
-def main():
+def main() -> None:
     """Parse the command line and run either the worker (--worker) or the orchestrator."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)
