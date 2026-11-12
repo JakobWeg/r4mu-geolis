@@ -15,13 +15,12 @@ Usage:
 """
 import argparse
 import configparser as cp
-import ctypes
-import ctypes.wintypes
 import datetime
 import glob
 import json
 import pathlib
 import shutil
+import sys
 import traceback
 import warnings
 
@@ -34,33 +33,38 @@ import pyarrow.parquet as pq
 from r4mu_geolis import location_registry as lr
 from r4mu_geolis import run_de
 from r4mu_geolis import vehicle_input as vi
-class _ProcessMemoryCountersEx(ctypes.Structure):
-    """ctypes mirror of the Win32 PROCESS_MEMORY_COUNTERS_EX structure (used by _self_memory_mb)."""
-    _fields_ = [
-        ("cb", ctypes.wintypes.DWORD),
-        ("PageFaultCount", ctypes.wintypes.DWORD),
-        ("PeakWorkingSetSize", ctypes.c_size_t),
-        ("WorkingSetSize", ctypes.c_size_t),
-        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-        ("PagefileUsage", ctypes.c_size_t),
-        ("PeakPagefileUsage", ctypes.c_size_t),
-        ("PrivateUsage", ctypes.c_size_t),
-    ]
+
+if sys.platform == "win32":
+    import ctypes
+    import ctypes.wintypes
+
+    class _ProcessMemoryCountersEx(ctypes.Structure):
+        """ctypes mirror of the Win32 PROCESS_MEMORY_COUNTERS_EX structure (used by _self_memory_mb)."""
+        _fields_ = [
+            ("cb", ctypes.wintypes.DWORD),
+            ("PageFaultCount", ctypes.wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
 
 
-_KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_PSAPI = ctypes.WinDLL("psapi", use_last_error=True)
-_KERNEL32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
-_KERNEL32.GetCurrentProcess.argtypes = []
-_PSAPI.GetProcessMemoryInfo.restype = ctypes.wintypes.BOOL
-_PSAPI.GetProcessMemoryInfo.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCountersEx), ctypes.wintypes.DWORD]
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _PSAPI = ctypes.WinDLL("psapi", use_last_error=True)
+    _KERNEL32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+    _KERNEL32.GetCurrentProcess.argtypes = []
+    _PSAPI.GetProcessMemoryInfo.restype = ctypes.wintypes.BOOL
+    _PSAPI.GetProcessMemoryInfo.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCountersEx), ctypes.wintypes.DWORD]
 
 
 def _self_memory_mb():
-    """Return this process's own working set and private bytes in MB (Windows only).
+    """Return this process's own working set and private bytes in MB (``(None, None)`` outside Windows).
 
     Queries GetProcessMemoryInfo from inside the process, because external monitoring tools were
     found to report unreliable memory values in the sandboxed environment.
@@ -76,6 +80,8 @@ def _self_memory_mb():
     - Explicit argtypes/restype on both API calls are required: without them the call returns FALSE on
       a 64-bit build because ctypes' default marshalling mismatches HANDLE/BOOL/DWORD.
     """
+    if sys.platform != "win32":
+        return None, None
     try:
         counters = _ProcessMemoryCountersEx()
         counters.cb = ctypes.sizeof(_ProcessMemoryCountersEx)
