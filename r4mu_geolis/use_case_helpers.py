@@ -73,40 +73,9 @@ def _new_availability_array(n_locations, simulation_steps, dtype):
     return arr
 
 
-def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_charging_events: gpd.GeoDataFrame):
-    """Move home_street events onto nearby street locations and resize all locations.
-
-    Every event with mode "home_street" is reassigned to the nearest street location within 1000 m
-    (CRS in metres) that still has a free charging point for the event's whole time window. A reassigned
-    event gets the new location_id, mode "street" and the geometry of that location. Afterwards
-    charging_points of every location is set to its maximum simultaneous occupancy, and
-    average_charging_capacity is recomputed as installed power / charging points.
-
-    Parameters
-    ----------
-    charging_locations : geopandas.GeoDataFrame
-        Locations with columns location_id, mode, charging_points and geometry (points); optionally
-        seed_installed_kw (kW installed before this year, see use_case.public()).
-    located_charging_events : geopandas.GeoDataFrame
-        Events with columns location_id, mode, geometry, event_start and event_time (time steps of
-        15 min) and station_charging_capacity (kW). Modified in place: location_id, mode and geometry
-        of reassigned events.
-
-    Returns
-    -------
-    tuple of (geopandas.GeoDataFrame, geopandas.GeoDataFrame)
-        The locations (RangeIndex, updated charging_points and average_charging_capacity in kW per
-        point) and the events.
-    """
-    max_distance = 1000  # metres
-
-    # Street locations and home_street events.
-    street_locations = charging_locations[charging_locations["mode"] == "street"].copy().reset_index(drop=True)
-    home_events = located_charging_events[located_charging_events["mode"] == "home_street"]
-
-    # Highest time step, determines the length of the occupancy arrays.
-    max_step = max(located_charging_events["event_start"].max(), (located_charging_events["event_start"]+located_charging_events["event_time"]).max())
-
+def _occupancy_per_location(charging_locations: gpd.GeoDataFrame, located_charging_events: gpd.GeoDataFrame,
+                            max_step: int) -> dict:
+    """Return ``{location_id: occupancy per time step}`` (int16 arrays of length ``max_step + 1``) of all locations."""
     # Occupancy per location (location_id -> simultaneous events per time step). int16 keeps memory small:
     # counts per step are always small, but a full year has ~35,000 steps.
     location_ids_all = charging_locations["location_id"].to_numpy()
@@ -129,7 +98,22 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
         diff[end] -= 1
     for loc_id, diff in diff_by_loc.items():
         occupancy_mask[loc_id] = np.cumsum(diff[:-1]).astype(np.int16)
+    return occupancy_mask
 
+
+def _reassign_home_street_events(home_events: gpd.GeoDataFrame, street_locations: gpd.GeoDataFrame,
+                                 occupancy_mask: dict, max_distance: float):
+    """Find a free street location within ``max_distance`` for every home_street event.
+
+    The nearest street location with a free charging point for the event's whole time window wins. The
+    occupancy arrays in ``occupancy_mask`` are updated in place (released at the old, occupied at the new
+    location).
+
+    Returns
+    -------
+    tuple of lists
+        ``(event index labels, new location ids, new geometries)`` of the reassigned events.
+    """
     # Spatial index of the street locations.
     street_locations_sindex = street_locations.sindex
 
@@ -144,7 +128,6 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
     ])
     street_geoms = street_locations.geometry.to_numpy()
     max_distance_sq = max_distance ** 2
-
 
     # Reassignments are only collected in the loop and written once afterwards: assigning cell by cell into
     # Arrow-backed pandas columns rebuilds the whole column every time (quadratic). This is equivalent because
@@ -204,13 +187,12 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
             # Occupy the steps at the new location.
             occupancy_mask[new_location_id][start:end] += 1
 
-
-    if reassigned_idx:
-        located_charging_events.loc[reassigned_idx, "location_id"] = reassigned_loc_id
-        located_charging_events.loc[reassigned_idx, "mode"] = "street"
-        located_charging_events.loc[reassigned_idx, "geometry"] = reassigned_geom
+    return reassigned_idx, reassigned_loc_id, reassigned_geom
 
 
+def _resize_locations(charging_locations: gpd.GeoDataFrame, located_charging_events: gpd.GeoDataFrame,
+                      occupancy_mask: dict) -> gpd.GeoDataFrame:
+    """Set charging_points to the peak occupancy and recompute the installed power of every location."""
     # Peak simultaneous occupancy per location, aligned to charging_locations via a lookup Series (avoids a
     # boolean-mask scan per location).
     max_concurrent_demand = pd.Series(
@@ -243,6 +225,55 @@ def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_cha
     installed = np.maximum(peak_power, seed_installed)
     charging_locations["average_charging_capacity"] = np.rint(
         np.where(points_now > 0, installed / np.maximum(points_now, 1), 0.0)).astype(int)
+    return charging_locations
+
+
+def postprocess_public_demands(charging_locations: gpd.GeoDataFrame, located_charging_events: gpd.GeoDataFrame):
+    """Move home_street events onto nearby street locations and resize all locations.
+
+    Every event with mode "home_street" is reassigned to the nearest street location within 1000 m
+    (CRS in metres) that still has a free charging point for the event's whole time window. A reassigned
+    event gets the new location_id, mode "street" and the geometry of that location. Afterwards
+    charging_points of every location is set to its maximum simultaneous occupancy, and
+    average_charging_capacity is recomputed as installed power / charging points.
+
+    Parameters
+    ----------
+    charging_locations : geopandas.GeoDataFrame
+        Locations with columns location_id, mode, charging_points and geometry (points); optionally
+        seed_installed_kw (kW installed before this year, see use_case.public()).
+    located_charging_events : geopandas.GeoDataFrame
+        Events with columns location_id, mode, geometry, event_start and event_time (time steps of
+        15 min) and station_charging_capacity (kW). Modified in place: location_id, mode and geometry
+        of reassigned events.
+
+    Returns
+    -------
+    tuple of (geopandas.GeoDataFrame, geopandas.GeoDataFrame)
+        The locations (RangeIndex, updated charging_points and average_charging_capacity in kW per
+        point) and the events.
+    """
+    max_distance = 1000  # metres
+
+    # Street locations and home_street events.
+    street_locations = charging_locations[charging_locations["mode"] == "street"].copy().reset_index(drop=True)
+    home_events = located_charging_events[located_charging_events["mode"] == "home_street"]
+
+    # Highest time step, determines the length of the occupancy arrays.
+    max_step = max(located_charging_events["event_start"].max(), (located_charging_events["event_start"]+located_charging_events["event_time"]).max())
+
+    # Occupancy per location (location_id -> simultaneous events per time step).
+    occupancy_mask = _occupancy_per_location(charging_locations, located_charging_events, max_step)
+
+    reassigned_idx, reassigned_loc_id, reassigned_geom = _reassign_home_street_events(
+        home_events, street_locations, occupancy_mask, max_distance)
+
+    if reassigned_idx:
+        located_charging_events.loc[reassigned_idx, "location_id"] = reassigned_loc_id
+        located_charging_events.loc[reassigned_idx, "mode"] = "street"
+        located_charging_events.loc[reassigned_idx, "geometry"] = reassigned_geom
+
+    charging_locations = _resize_locations(charging_locations, located_charging_events, occupancy_mask)
 
     return charging_locations, located_charging_events
 
@@ -261,7 +292,7 @@ def park_time_limitation(charging_events, data_dict, charging_use_case):
     charging_events : pandas.DataFrame
         Events with charging_use_case, event_start, event_time (time steps of 15 min), energy (kWh) and
         station_charging_capacity (kW). Modified in place: event_time of the selected events is
-        overwritten, and the helper columns original_event_time and wurde_begrenzt are added.
+        overwritten, and the helper columns original_event_time and was_limited are added.
     data_dict : dict
         Config with charging_time_limit_duration, charging_time_limit_start and charging_time_limit_end
         (hours / hours of day, e.g. 4, 9, 21).
@@ -271,80 +302,80 @@ def park_time_limitation(charging_events, data_dict, charging_use_case):
     Returns
     -------
     pandas.DataFrame
-        The events with the shortened event_time and a boolean column wurde_begrenzt (True where the
+        The events with the shortened event_time and a boolean column was_limited (True where the
         duration was reduced); original_event_time is dropped again.
     """
 
     df = charging_events
     # The config values are hours and hours of day, but event times run in 15-minute steps (96 per day), so
     # convert hours to steps first.
-    tag_laenge = 96  # 24 h in 15-minute steps
-    schritte_je_stunde = tag_laenge // 24  # 4
-    limit_schritte = data_dict["charging_time_limit_duration"] * schritte_je_stunde # 4 h -> 16 steps
-    start_grenze = data_dict["charging_time_limit_start"] * schritte_je_stunde # 09:00 -> step 36
-    end_grenze = data_dict["charging_time_limit_end"] * schritte_je_stunde # 21:00 -> step 84
+    steps_per_day = 96  # 24 h in 15-minute steps
+    steps_per_hour = steps_per_day // 24  # 4
+    limit_steps = data_dict["charging_time_limit_duration"] * steps_per_hour # 4 h -> 16 steps
+    window_start = data_dict["charging_time_limit_start"] * steps_per_hour # 09:00 -> step 36
+    window_end = data_dict["charging_time_limit_end"] * steps_per_hour # 21:00 -> step 84
 
-    def begrenze_event(start, dauer, lade):
+    def limit_event(start, duration, charge_steps):
         """Return the limited duration (time steps) of one event.
 
-        start : first time step, dauer : original duration (steps), lade : steps needed at station power.
+        start : first time step, duration : original duration (steps), charge_steps : steps needed at station power.
         """
-        ende = start + dauer
+        end = start + duration
 
-        neuer_start = start
-        neue_dauer = 0
+        cursor = start
+        limited_duration = 0
 
-        while neuer_start < ende:
-            tag_start = (neuer_start // tag_laenge) * tag_laenge
-            fenster_start = tag_start + start_grenze
-            fenster_ende = tag_start + end_grenze
+        while cursor < end:
+            day_start = (cursor // steps_per_day) * steps_per_day
+            day_window_start = day_start + window_start
+            day_window_end = day_start + window_end
 
-            teil_ende = min(ende, tag_start + tag_laenge)
-            teil_dauer = teil_ende - neuer_start
+            part_end = min(end, day_start + steps_per_day)
+            part_duration = part_end - cursor
 
-            if neuer_start >= fenster_ende or teil_ende <= fenster_start:
-                neue_dauer += teil_dauer
-                neuer_start += teil_dauer
+            if cursor >= day_window_end or part_end <= day_window_start:
+                limited_duration += part_duration
+                cursor += part_duration
                 continue
 
-            overlap_start = max(neuer_start, fenster_start)
-            overlap_end = min(teil_ende, fenster_ende)
+            overlap_start = max(cursor, day_window_start)
+            overlap_end = min(part_end, day_window_end)
             overlap = max(0, overlap_end - overlap_start)
 
             # Exception: an event starting within the last limit window before the window end is kept.
-            if neuer_start >= fenster_ende - limit_schritte:
-                neue_dauer += teil_dauer
-                neuer_start += teil_dauer
+            if cursor >= day_window_end - limit_steps:
+                limited_duration += part_duration
+                cursor += part_duration
                 continue
 
-            max_ladezeit = lade if lade > limit_schritte else limit_schritte
-            begrenzt_overlap = min(overlap, max_ladezeit)
+            max_charge_time = charge_steps if charge_steps > limit_steps else limit_steps
+            limited_overlap = min(overlap, max_charge_time)
 
-            vor_fenster = max(0, fenster_start - neuer_start)
-            neue_dauer += vor_fenster + begrenzt_overlap
+            before_window = max(0, day_window_start - cursor)
+            limited_duration += before_window + limited_overlap
 
-            neuer_start = fenster_ende
+            cursor = day_window_end
 
-        return int(min(neue_dauer, dauer))
+        return int(min(limited_duration, duration))
 
     # Keep the original duration to flag shortened events.
     df['original_event_time'] = df['event_time']
 
     # Assign with .loc[mask, col] in one step: chained assignment does not update the original under copy-on-
     # write, and .apply(axis=1) builds a Series per row (slow for hundreds of thousands of events).
-    # begrenze_event therefore works on plain numpy arrays.
+    # limit_event therefore works on plain numpy arrays.
     mask = charging_events["charging_use_case"] == charging_use_case
     if mask.any():
         starts = df.loc[mask, "event_start"].to_numpy()
-        dauern = df.loc[mask, "event_time"].to_numpy()
-        lade_arr = df.loc[mask, "energy"].to_numpy() / df.loc[mask, "station_charging_capacity"].to_numpy() * 4
+        durations = df.loc[mask, "event_time"].to_numpy()
+        charge_steps_arr = df.loc[mask, "energy"].to_numpy() / df.loc[mask, "station_charging_capacity"].to_numpy() * steps_per_hour
         limited = np.fromiter(
-            (begrenze_event(s, d, charge) for s, d, charge in zip(starts, dauern, lade_arr)),
+            (limit_event(s, d, charge) for s, d, charge in zip(starts, durations, charge_steps_arr)),
             dtype=np.int64, count=len(starts),
         )
         df.loc[mask, "event_time"] = limited
 
-    df['wurde_begrenzt'] = df['event_time'] < df['original_event_time']
+    df['was_limited'] = df['event_time'] < df['original_event_time']
 
     return df.drop(columns=['original_event_time'])
 

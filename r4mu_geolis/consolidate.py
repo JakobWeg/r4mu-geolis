@@ -285,60 +285,18 @@ def _derive_target_event_columns(df: pd.DataFrame, eta_cp: float) -> pd.DataFram
     return out[EV_EVENT_OUTPUT_COLUMNS]
 
 
-def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path: pathlib.Path,
-                      rs7_code: int, offsets: dict, registry: "lr.LocationRegistry", profile_registry: dict,
-                      eta_cp: float):
-    """Build one Gemeinde's rows for the five per-Gemeinde output tables.
-
-    Reads the Gemeinde's vehicle-profile table and charging-location files, resolves each vehicle to
-    its pool profile (ev_id), writes events only for profiles seen for the first time, assigns global
-    location ids through the location registry and maps every placed charging event to its location.
-    ev_count_municipality is not built here; main() derives it from the concatenated tables.
+def _read_vehicle_profiles(vehicle_profile_path: pathlib.Path) -> pd.DataFrame:
+    """Read one Gemeinde's vehicle-profile table with plain numpy/object dtypes.
 
     Parameters
     ----------
-    ags : str
-        8-digit AGS (Gemeinde key), written to the output as int32 (leading zero dropped).
-    gemeinde_dir : pathlib.Path
-        Directory with the Gemeinde's raw ``output_*_charging-locations.parquet`` files.
     vehicle_profile_path : pathlib.Path
-        The Gemeinde's ``vehicle_profiles/<ags>.parquet`` (one row per vehicle and event).
-    rs7_code : int
-        RegioStaR7 code (71-77, see RS7_CODE) of the Gemeinde.
-    offsets : dict
-        Running global id counters with keys "ev", "event", "mapping_muni", "mapping_event_loc" and
-        "location". Mutated in place, and only at the end of the call, so a failing call leaves it
-        untouched.
-    registry : location_registry.LocationRegistry
-        Assigns location_id via (use_case, candidate_uid), so a location already placed in an earlier
-        scenario year keeps its id; new locations get new ids.
-    profile_registry : dict
-        source_file -> {"ev_id", "event_id_start"}; in memory only (profile identity does not need to
-        survive scenario years). A profile already seen in this run is not written again.
-    eta_cp : float
-        Charging-point efficiency, passed to _derive_target_event_columns.
+        ``vehicle_profiles/<ags>.parquet`` of the Gemeinde; only ``VP_NEEDED_COLUMNS`` are read.
 
     Returns
     -------
-    tuple of 5 pd.DataFrame
-        (ev_pool_rows, ev_mapping_muni_rows, ev_charging_location_rows, ev_event_rows,
-        ev_mapping_event_loc_rows):
-
-        - ev_pool: ev_id (int32), rs7_id (int8), type (car type); one row per new profile.
-        - ev_mapping_ev_municipality: id (int64, one per sampled vehicle instance), ev_id, ags (int32).
-        - ev_charging_location: GeoDataFrame with location_id (global id), charging_points,
-          average_charging_capacity (kW, int32), use_case (target vocabulary), candidate_uid,
-          is_synthetic_location, geometry; None if the Gemeinde has no used location. Only locations
-          that at least one event of this year resolved to are kept.
-        - ev_event: event_id (int64), ev_id and EV_EVENT_OUTPUT_COLUMNS; rows of new profiles only.
-        - ev_mapping_event_location: id (int64), event_id (int32), location_id (int32), use_case.
-
-    Notes
-    -----
-    - Must be called strictly sequentially (not from parallel workers): the global ids are gapless in
-      visitation order.
-    - Raises ValueError if a vp row has no registered profile or no matching location. The caller is
-      expected to skip that Gemeinde.
+    pd.DataFrame
+        One row per vehicle and event; string columns are object dtype.
     """
     # dtype_backend="numpy_nullable" instead of pandas 3.x's Arrow-backed default: Arrow string
     # kernels raised spurious ArrowMemoryError/ArrowException on arbitrary Gemeinden late in long runs
@@ -350,7 +308,33 @@ def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path:
     string_cols = vp.select_dtypes(include="string").columns
     if len(string_cols):
         vp = vp.astype({c: object for c in string_cols})
+    return vp
 
+
+def _register_vehicle_profiles(vp: pd.DataFrame, rs7_code: int, offsets: dict, profile_registry: dict,
+                               eta_cp: float):
+    """Resolve each vehicle to its pool profile and build the rows of profiles seen for the first time.
+
+    Parameters
+    ----------
+    vp : pd.DataFrame
+        Vehicle profiles of the Gemeinde (:func:`_read_vehicle_profiles`).
+    rs7_code : int
+        RegioStaR7 code (71-77) written to ev_pool.
+    offsets : dict
+        Running global id counters; "ev" and "event" are advanced here.
+    profile_registry : dict
+        source_file -> {"ev_id", "event_id_start"}; new profiles are registered, and rolled back if the
+        event rows of this Gemeinde cannot be built.
+    eta_cp : float
+        Charging-point efficiency, passed to :func:`_derive_target_event_columns`.
+
+    Returns
+    -------
+    tuple
+        ``(vehicles_local, ev_pool_rows, ev_event_rows)``: one row per distinct vehicle of the Gemeinde
+        (with its ``ev_id``), and the ev_pool and ev_event rows of the new profiles.
+    """
     # --- vehicles -> ev_pool / ev_event / ev_mapping_ev_municipality ---
     vehicles_local = vp[["vehicle_id", "car_type", "source_file"]].drop_duplicates("vehicle_id").reset_index(drop=True)
     n_vehicles = len(vehicles_local)
@@ -424,16 +408,31 @@ def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path:
             raise
     ev_event_rows = (pd.concat(event_frames, ignore_index=True) if event_frames
                       else pd.DataFrame({c: pd.array([], dtype=dt) for c, dt in EV_EVENT_DTYPES.items()}))
+    return vehicles_local, ev_pool_rows, ev_event_rows
 
-    ev_mapping_muni_rows = pd.DataFrame({
-        # The "id" is the sampled vehicle instance's own handle; the spec has no separate instance id.
-        "id": np.arange(n_vehicles, dtype=np.int64) + offsets["mapping_muni"],
-        "ev_id": vehicles_local["ev_id"],
-        # AGS as int per the target format (leading zero of Bundesland 01-09 dropped; zfill(8) restores
-        # it). int32 is safe: AGS is a fixed 8-digit code.
-        "ags": np.int32(ags),
-    })
 
+def _read_gemeinde_locations(gemeinde_dir: pathlib.Path, vp: pd.DataFrame, registry: "lr.LocationRegistry",
+                             offsets: dict):
+    """Read the Gemeinde's charging locations and assign their global location ids.
+
+    Parameters
+    ----------
+    gemeinde_dir : pathlib.Path
+        Directory with the Gemeinde's raw ``output_*_charging-locations.parquet`` files.
+    vp : pd.DataFrame
+        Vehicle profiles of the Gemeinde; locations that no event of this year resolved to are dropped.
+    registry : location_registry.LocationRegistry
+        Assigns the ids via (use_case, candidate_uid).
+    offsets : dict
+        Running global id counters (only "location" is read, for output without ``candidate_uid``).
+
+    Returns
+    -------
+    tuple
+        ``(ev_charging_location_rows, key_to_global_loc, key_to_use_case)``: the ev_charging_location rows
+        (None if the Gemeinde has no used location) and the maps ``"<use_case>_<local id>"`` -> global
+        location id / target-vocabulary use case.
+    """
     # --- locations -> ev_charging_location ---
     loc_frames = []
     for f in sorted(glob.glob(str(gemeinde_dir / "output_*_charging-locations.parquet"))):
@@ -450,6 +449,7 @@ def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path:
         loc_frames.append(g)
 
     key_to_global_loc = {}
+    key_to_use_case = {}
     ev_charging_location_rows = None
     if loc_frames:
         locs_local = pd.concat(loc_frames, ignore_index=True)
@@ -528,7 +528,16 @@ def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path:
                         "use_case", "candidate_uid", "is_synthetic_location", "geometry"]],
             geometry="geometry", crs=locs_local.crs,
         )
+    return ev_charging_location_rows, key_to_global_loc, key_to_use_case
 
+
+def _map_events_to_locations(vp: pd.DataFrame, profile_registry: dict, offsets: dict, key_to_global_loc: dict,
+                             key_to_use_case: dict) -> pd.DataFrame:
+    """Build the ev_mapping_event_location rows: ``event_id`` -> global ``location_id`` of every placed event.
+
+    Raises ValueError if a vp row has no registered profile, or a location that is missing from
+    ``key_to_global_loc``.
+    """
     # --- ev_mapping_event_location: event_id -> location_id (+ use_case) ---
     # pos_in_profile is each row's 0-based position in its profile's original source CSV (set in
     # vehicle_input._load_raw_profile before any per-instance filtering), i.e. its offset into the
@@ -598,6 +607,83 @@ def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path:
             {"id": pd.array([], dtype="int64"), "event_id": pd.array([], dtype="int32"),
              "location_id": pd.array([], dtype="int32"), "use_case": pd.array([], dtype="object")}
         )
+    return ev_mapping_event_loc_rows
+
+
+def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path: pathlib.Path,
+                      rs7_code: int, offsets: dict, registry: "lr.LocationRegistry", profile_registry: dict,
+                      eta_cp: float):
+    """Build one Gemeinde's rows for the five per-Gemeinde output tables.
+
+    Reads the Gemeinde's vehicle-profile table and charging-location files, resolves each vehicle to
+    its pool profile (ev_id), writes events only for profiles seen for the first time, assigns global
+    location ids through the location registry and maps every placed charging event to its location.
+    ev_count_municipality is not built here; main() derives it from the concatenated tables.
+
+    Parameters
+    ----------
+    ags : str
+        8-digit AGS (Gemeinde key), written to the output as int32 (leading zero dropped).
+    gemeinde_dir : pathlib.Path
+        Directory with the Gemeinde's raw ``output_*_charging-locations.parquet`` files.
+    vehicle_profile_path : pathlib.Path
+        The Gemeinde's ``vehicle_profiles/<ags>.parquet`` (one row per vehicle and event).
+    rs7_code : int
+        RegioStaR7 code (71-77, see RS7_CODE) of the Gemeinde.
+    offsets : dict
+        Running global id counters with keys "ev", "event", "mapping_muni", "mapping_event_loc" and
+        "location". Mutated in place, and only at the end of the call, so a failing call leaves it
+        untouched.
+    registry : location_registry.LocationRegistry
+        Assigns location_id via (use_case, candidate_uid), so a location already placed in an earlier
+        scenario year keeps its id; new locations get new ids.
+    profile_registry : dict
+        source_file -> {"ev_id", "event_id_start"}; in memory only (profile identity does not need to
+        survive scenario years). A profile already seen in this run is not written again.
+    eta_cp : float
+        Charging-point efficiency, passed to _derive_target_event_columns.
+
+    Returns
+    -------
+    tuple of 5 pd.DataFrame
+        (ev_pool_rows, ev_mapping_muni_rows, ev_charging_location_rows, ev_event_rows,
+        ev_mapping_event_loc_rows):
+
+        - ev_pool: ev_id (int32), rs7_id (int8), type (car type); one row per new profile.
+        - ev_mapping_ev_municipality: id (int64, one per sampled vehicle instance), ev_id, ags (int32).
+        - ev_charging_location: GeoDataFrame with location_id (global id), charging_points,
+          average_charging_capacity (kW, int32), use_case (target vocabulary), candidate_uid,
+          is_synthetic_location, geometry; None if the Gemeinde has no used location. Only locations
+          that at least one event of this year resolved to are kept.
+        - ev_event: event_id (int64), ev_id and EV_EVENT_OUTPUT_COLUMNS; rows of new profiles only.
+        - ev_mapping_event_location: id (int64), event_id (int32), location_id (int32), use_case.
+
+    Notes
+    -----
+    - Must be called strictly sequentially (not from parallel workers): the global ids are gapless in
+      visitation order.
+    - Raises ValueError if a vp row has no registered profile or no matching location. The caller is
+      expected to skip that Gemeinde.
+    """
+    vp = _read_vehicle_profiles(vehicle_profile_path)
+
+    vehicles_local, ev_pool_rows, ev_event_rows = _register_vehicle_profiles(
+        vp, rs7_code, offsets, profile_registry, eta_cp)
+    n_vehicles = len(vehicles_local)
+
+    ev_mapping_muni_rows = pd.DataFrame({
+        # The "id" is the sampled vehicle instance's own handle; the spec has no separate instance id.
+        "id": np.arange(n_vehicles, dtype=np.int64) + offsets["mapping_muni"],
+        "ev_id": vehicles_local["ev_id"],
+        # AGS as int per the target format (leading zero of Bundesland 01-09 dropped; zfill(8) restores
+        # it). int32 is safe: AGS is a fixed 8-digit code.
+        "ags": np.int32(ags),
+    })
+
+    ev_charging_location_rows, key_to_global_loc, key_to_use_case = _read_gemeinde_locations(
+        gemeinde_dir, vp, registry, offsets)
+    ev_mapping_event_loc_rows = _map_events_to_locations(
+        vp, profile_registry, offsets, key_to_global_loc, key_to_use_case)
 
     offsets["mapping_muni"] += n_vehicles
     offsets["mapping_event_loc"] += len(ev_mapping_event_loc_rows)
@@ -605,6 +691,198 @@ def process_gemeinde(ags: str, gemeinde_dir: pathlib.Path, vehicle_profile_path:
         offsets["location"] += len(ev_charging_location_rows)
 
     return ev_pool_rows, ev_mapping_muni_rows, ev_charging_location_rows, ev_event_rows, ev_mapping_event_loc_rows
+
+
+def _parse_args(argv=None) -> argparse.Namespace:
+    """Parse the command line of the consolidation (see :func:`main` for the arguments)."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--result_dir", required=True)
+    parser.add_argument("--vehicle_input_file", default="scenario/input_vehicles_2024.xlsx")
+    parser.add_argument("--out_dir", required=True)
+    parser.add_argument("--limit", type=int, default=None, help="only process the first N Gemeinden (testing)")
+    parser.add_argument("--ags", nargs="+", default=None, help="only process these specific AGS (testing)")
+    parser.add_argument("--config_file", default="scenario/config_DE.cfg",
+                         help="checked for [analysis] run_evaluation to decide whether to build evaluation_report.xlsx afterwards")
+    parser.add_argument("--location_registry_path", default=None,
+                         help="multi-year scenario chain (see location_registry.py) - same path across all years "
+                              "in one chain, so location_id stays consistent; defaults to <out_dir>/../location_registry.parquet")
+    parser.add_argument("--drop_candidate_uid", action="store_true",
+                         help="omit candidate_uid from the final ev_charging_location.parquet - only safe for the "
+                              "LAST scenario year in a chain (e.g. 2045 in 2024->2037->2045): every earlier year's "
+                              "own candidate_uid is still read back by the NEXT year's run_de.py (see "
+                              "location_registry.py's merge_previous_scenario_into_candidates) to carry existing "
+                              "locations forward, so dropping it from an earlier year's output breaks that for "
+                              "whichever later year would have needed it.")
+    return parser.parse_args(argv)
+
+
+def _read_eta_cp(config_file: str) -> float:
+    """Read the charging-point efficiency ``[basic] eta_cp`` from the config (0.9 if not set).
+
+    It is needed early because every Gemeinde's :func:`_derive_target_event_columns` call uses it.
+    """
+    _early_cfg = cp.ConfigParser()
+    if pathlib.Path(config_file).is_file():
+        _early_cfg.read(config_file)
+    return _early_cfg.getfloat("basic", "eta_cp", fallback=0.9) if _early_cfg.has_section("basic") else 0.9
+
+
+class _BatchWriter:
+    """Append batches of DataFrames to one Parquet file with a fixed schema."""
+
+    def __init__(self, path, encoding):
+        """Store the target path and the ParquetWriter encoding kwargs; the file opens on first flush."""
+        self.path, self.encoding, self.handle = path, encoding, None
+
+    def flush(self, frames):
+        """Concatenate the buffered frames, write them as row groups and empty the list in place."""
+        if not frames:
+            return
+        table = pa.Table.from_pandas(pd.concat(frames, ignore_index=True), preserve_index=False)
+        # Force large_string for every string column. pyarrow promotes a column to large_string
+        # only once a batch's string volume crosses an internal threshold (batches with a megacity
+        # do, small ones don't), which made a later batch's schema differ from the file schema
+        # fixed by the first batch ("Table schema does not match schema used to create file").
+        table = table.cast(pa.schema([
+            f.with_type(pa.large_string()) if pa.types.is_string(f.type) else f
+            for f in table.schema
+        ]))
+        if self.handle is None:
+            self.handle = pq.ParquetWriter(self.path, table.schema, **self.encoding)
+        self.handle.write_table(table, row_group_size=ROW_GROUP_SIZE)
+        frames.clear()
+
+    def close(self):
+        """Close the underlying ParquetWriter if one was opened."""
+        if self.handle is not None:
+            self.handle.close()
+
+
+def _write_small_tables(ev_pool_batches: list, mapping_muni_batches: list, out_dir: pathlib.Path):
+    """Write ev_pool and ev_mapping_ev_municipality; return both concatenated tables."""
+    ev_pool_all = pd.concat(ev_pool_batches, ignore_index=True)
+    pq.write_table(pa.Table.from_pandas(ev_pool_all, preserve_index=False), out_dir / "ev_pool.parquet",
+                    use_dictionary=["rs7_id", "type"],
+                    column_encoding={"ev_id": "DELTA_BINARY_PACKED"}, version="2.6")
+
+    mapping_muni_all = pd.concat(mapping_muni_batches, ignore_index=True)
+    pq.write_table(pa.Table.from_pandas(mapping_muni_all, preserve_index=False), out_dir / "ev_mapping_ev_municipality.parquet",
+                    use_dictionary=["ags", "ev_id"], column_encoding={"id": "DELTA_BINARY_PACKED"},
+                    version="2.6")
+    return ev_pool_all, mapping_muni_all
+
+
+def _write_locations(location_batches: list, out_dir: pathlib.Path, drop_candidate_uid: bool):
+    """Write ev_charging_location from the per-Gemeinde location rows; return the final number of locations.
+
+    Returns None if there are no location rows. Duplicated location ids (a real-world candidate matched by
+    two adjacent Gemeinden) are merged.
+    """
+    final_n_locations = None
+    if location_batches:
+        all_locations = gpd.GeoDataFrame(pd.concat(location_batches, ignore_index=True),
+                                          geometry="geometry", crs=location_batches[0].crs)
+        # Two Gemeinden can match the same real-world candidate (e.g. a home_apartment building picked
+        # up by the spatial joins of two adjacent Gemeinden). The registry gives both occurrences the
+        # same location_id, but each Gemeinde appends its own row, so location_id can be duplicated.
+        # Merge: charging_points are summed (each occurrence is its own share of demand at the site),
+        # average_charging_capacity takes the max, everything else is the same physical location.
+        if all_locations["location_id"].duplicated().any():
+            merged = all_locations.groupby("location_id", as_index=False).agg({
+                "charging_points": "sum",
+                "average_charging_capacity": "max",
+                "use_case": "first",
+                "candidate_uid": "first",
+                "is_synthetic_location": "first",
+                "geometry": "first",
+            })
+            all_locations = gpd.GeoDataFrame(merged, geometry="geometry", crs=location_batches[0].crs)
+        loc_dictionary_cols = ["charging_points", "average_charging_capacity", "use_case"]
+        if drop_candidate_uid:
+            # Only safe for the last year of a scenario chain (see the --drop_candidate_uid help text).
+            all_locations = all_locations.drop(columns=["candidate_uid"])
+        else:
+            loc_dictionary_cols.append("candidate_uid")
+        all_locations.to_parquet(
+            out_dir / "ev_charging_location.parquet",
+            use_dictionary=loc_dictionary_cols,
+            column_encoding={"location_id": "DELTA_BINARY_PACKED"}, version="2.6")
+        final_n_locations = len(all_locations)
+    return final_n_locations
+
+
+def _write_count_municipality(mapping_muni_all: pd.DataFrame, ev_pool_all: pd.DataFrame, out_dir: pathlib.Path) -> None:
+    """Write ev_count_municipality: sampled vehicles per Gemeinde and car type, plus rs7_id."""
+    # The car types keep
+    # this pipeline's own vocabulary (bev_commercial, phev_commercial, bev_light_duty_vehicle) instead of
+    # the target format's single "lgv" category. Derived from the built tables, so it reflects the
+    # vehicles actually sampled (after rounding), not the input demand.
+    joined = mapping_muni_all.merge(ev_pool_all[["ev_id", "rs7_id", "type"]], on="ev_id")
+    counts = joined.pivot_table(index="ags", columns="type", values="id", aggfunc="count", fill_value=0)
+    rs7_per_ags = joined.groupby("ags")["rs7_id"].first()
+    car_type_order = [c for c in vi.CAR_TYPE_COLUMNS.values() if c in counts.columns]
+    ev_count_municipality = counts[car_type_order].reset_index()
+    # int32 for the counts: unlike the other bounded columns this scales with demand (2037 has ~12.8x
+    # the vehicles of 2024), and 16-bit types are too close to a megacity's dominant car type.
+    ev_count_municipality[car_type_order] = ev_count_municipality[car_type_order].astype(np.int32)
+    # rs7_id: fixed 71-77 vocabulary, int8 as in ev_pool.
+    ev_count_municipality["rs7_id"] = ev_count_municipality["ags"].map(rs7_per_ags).astype(np.int8)
+    ev_count_municipality.to_parquet(out_dir / "ev_count_municipality.parquet", engine="pyarrow", index=False)
+
+
+def _write_metadata(cfg: "cp.ConfigParser", args: argparse.Namespace, registry_path: pathlib.Path,
+                    result_dir: pathlib.Path, out_dir: pathlib.Path, offsets: dict, final_n_locations) -> None:
+    """Write ``metadata_geolis_run.json`` and copy ``metadata_simbev_run.json`` from the SimBEV pool run."""
+    simbev_pool_dir = cfg.get("data", "simbev_pool_dir", fallback=None) if cfg.has_section("data") else None
+    if simbev_pool_dir:
+        simbev_metadata_src = pathlib.Path(simbev_pool_dir) / "metadata_simbev_run.json"
+        if simbev_metadata_src.is_file():
+            shutil.copyfile(simbev_metadata_src, out_dir / "metadata_simbev_run.json")
+        else:
+            warnings.warn(f"metadata_simbev_run.json not found at {simbev_metadata_src}, skipping copy")
+    geolis_metadata = {
+        "scenario_name": cfg.get("data", "scenario_name", fallback=None) if cfg.has_section("data") else None,
+        "vehicle_input_file": str(args.vehicle_input_file),
+        "simbev_pool_dir": simbev_pool_dir,
+        "previous_scenario_dir": cfg.get("data", "previous_scenario_dir", fallback=None) if cfg.has_section("data") else None,
+        "location_registry_path": str(registry_path),
+        "random_seed": cfg.getint("basic", "random_seed", fallback=None) if cfg.has_section("basic") else None,
+        "result_dir": str(result_dir),
+        "consolidated_at": datetime.datetime.now().isoformat(),
+        "n_vehicle_instances": int(offsets["mapping_muni"]),
+        "n_distinct_evs": int(offsets["ev"]),
+        "n_event_rows": int(offsets["event"]),
+        "n_locations": int(final_n_locations) if final_n_locations is not None else int(offsets["location"]),
+    }
+    with open(out_dir / "metadata_geolis_run.json", "w") as f:
+        json.dump(geolis_metadata, f, indent=2, default=str)
+
+
+def _build_reports(cfg: "cp.ConfigParser", args: argparse.Namespace, result_dir: pathlib.Path,
+                   out_dir: pathlib.Path) -> None:
+    """Build the evaluation, data-quality and dataset reports according to the config's ``[analysis]`` section."""
+    # Master switch over all three reports (evaluation_report.xlsx, data_quality_report.html,
+    # dataset_report.html). With build_reports = false a run still produces the core tables, which the
+    # next scenario year's location-registry chain needs, without depending on this memory-heavy phase.
+    # Defaults to true.
+    build_reports = cfg.getboolean("analysis", "build_reports", fallback=True) if cfg.has_section("analysis") else True
+    if not build_reports:
+        print("--- [analysis] build_reports = false - skipping all three reports ---")
+        return
+
+    run_evaluation = cfg.getboolean("analysis", "run_evaluation", fallback=False) if cfg.has_section("analysis") else False
+    if run_evaluation:
+        from r4mu_geolis.reports import build_evaluation_report as ber
+        ber.write_report(result_dir, out_dir, args.vehicle_input_file, out_dir / "evaluation_report.xlsx")
+
+    # Always built, independent of run_evaluation: the referential-integrity check (does every charging
+    # event have a location?) is cheap compared to the consolidation and catches regressions early.
+    from r4mu_geolis.reports import build_data_quality_report as bdq
+    bdq.write_report(out_dir, out_dir / "data_quality_report.html")
+
+    # Structural overview of the six output tables (schemas, use-case/geo breakdowns, weekly load profile).
+    from r4mu_geolis.reports import build_dataset_report as bdr
+    bdr.write_report(out_dir, out_dir / "dataset_report.html")
 
 
 def main():
@@ -628,31 +906,8 @@ def main():
     - The location registry is saved every 1,000 Gemeinden and at the end.
     - Raises FileNotFoundError if ``--config_file`` does not exist.
     """
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--result_dir", required=True)
-    parser.add_argument("--vehicle_input_file", default="scenario/input_vehicles_2024.xlsx")
-    parser.add_argument("--out_dir", required=True)
-    parser.add_argument("--limit", type=int, default=None, help="only process the first N Gemeinden (testing)")
-    parser.add_argument("--ags", nargs="+", default=None, help="only process these specific AGS (testing)")
-    parser.add_argument("--config_file", default="scenario/config_DE.cfg",
-                         help="checked for [analysis] run_evaluation to decide whether to build evaluation_report.xlsx afterwards")
-    parser.add_argument("--location_registry_path", default=None,
-                         help="multi-year scenario chain (see location_registry.py) - same path across all years "
-                              "in one chain, so location_id stays consistent; defaults to <out_dir>/../location_registry.parquet")
-    parser.add_argument("--drop_candidate_uid", action="store_true",
-                         help="omit candidate_uid from the final ev_charging_location.parquet - only safe for the "
-                              "LAST scenario year in a chain (e.g. 2045 in 2024->2037->2045): every earlier year's "
-                              "own candidate_uid is still read back by the NEXT year's run_de.py (see "
-                              "location_registry.py's merge_previous_scenario_into_candidates) to carry existing "
-                              "locations forward, so dropping it from an earlier year's output breaks that for "
-                              "whichever later year would have needed it.")
-    args = parser.parse_args()
-
-    # eta_cp is read early because every Gemeinde's _derive_target_event_columns call needs it.
-    _early_cfg = cp.ConfigParser()
-    if pathlib.Path(args.config_file).is_file():
-        _early_cfg.read(args.config_file)
-    eta_cp = _early_cfg.getfloat("basic", "eta_cp", fallback=0.9) if _early_cfg.has_section("basic") else 0.9
+    args = _parse_args()
+    eta_cp = _read_eta_cp(args.config_file)
 
     result_dir = pathlib.Path(args.result_dir)
     out_dir = pathlib.Path(args.out_dir)
@@ -675,44 +930,11 @@ def main():
     offsets = {"ev": 0, "event": 0, "mapping_muni": 0, "mapping_event_loc": 0, "location": 0}
     profile_registry = {}  # source_file -> {"ev_id", "event_id_start"} - see process_gemeinde()
 
-    # The encoding/dtype constants (ROW_GROUP_SIZE, EV_EVENT_ENCODING, MAPPING_EVENT_LOC_ENCODING,
-    # FLUSH_ROWS) live at module level so consolidate_chunked.py can reuse them.
-
-    class Writer:
-        """Append batches of DataFrames to one Parquet file with a fixed schema."""
-
-        def __init__(self, path, encoding):
-            """Store the target path and the ParquetWriter encoding kwargs; the file opens on first flush."""
-            self.path, self.encoding, self.handle = path, encoding, None
-
-        def flush(self, frames):
-            """Concatenate the buffered frames, write them as row groups and empty the list in place."""
-            if not frames:
-                return
-            table = pa.Table.from_pandas(pd.concat(frames, ignore_index=True), preserve_index=False)
-            # Force large_string for every string column. pyarrow promotes a column to large_string
-            # only once a batch's string volume crosses an internal threshold (batches with a megacity
-            # do, small ones don't), which made a later batch's schema differ from the file schema
-            # fixed by the first batch ("Table schema does not match schema used to create file").
-            table = table.cast(pa.schema([
-                f.with_type(pa.large_string()) if pa.types.is_string(f.type) else f
-                for f in table.schema
-            ]))
-            if self.handle is None:
-                self.handle = pq.ParquetWriter(self.path, table.schema, **self.encoding)
-            self.handle.write_table(table, row_group_size=ROW_GROUP_SIZE)
-            frames.clear()
-
-        def close(self):
-            """Close the underlying ParquetWriter if one was opened."""
-            if self.handle is not None:
-                self.handle.close()
-
     ev_pool_batches, mapping_muni_batches, location_batches = [], [], []
     event_buffer, mapping_event_loc_buffer = [], []
     event_buffer_rows = mapping_event_loc_buffer_rows = 0
-    event_writer = Writer(out_dir / "ev_event.parquet", EV_EVENT_ENCODING)
-    mapping_event_loc_writer = Writer(out_dir / "ev_mapping_event_location.parquet", MAPPING_EVENT_LOC_ENCODING)
+    event_writer = _BatchWriter(out_dir / "ev_event.parquet", EV_EVENT_ENCODING)
+    mapping_event_loc_writer = _BatchWriter(out_dir / "ev_mapping_event_location.parquet", MAPPING_EVENT_LOC_ENCODING)
 
     print(f"--- consolidating {len(ags_list)} Gemeinden from {result_dir} ---")
     for i, ags in enumerate(ags_list, start=1):
@@ -770,62 +992,9 @@ def main():
     mapping_event_loc_writer.close()
     registry.save()
 
-    ev_pool_all = pd.concat(ev_pool_batches, ignore_index=True)
-    pq.write_table(pa.Table.from_pandas(ev_pool_all, preserve_index=False), out_dir / "ev_pool.parquet",
-                    use_dictionary=["rs7_id", "type"],
-                    column_encoding={"ev_id": "DELTA_BINARY_PACKED"}, version="2.6")
-
-    mapping_muni_all = pd.concat(mapping_muni_batches, ignore_index=True)
-    pq.write_table(pa.Table.from_pandas(mapping_muni_all, preserve_index=False), out_dir / "ev_mapping_ev_municipality.parquet",
-                    use_dictionary=["ags", "ev_id"], column_encoding={"id": "DELTA_BINARY_PACKED"},
-                    version="2.6")
-
-    final_n_locations = None
-    if location_batches:
-        all_locations = gpd.GeoDataFrame(pd.concat(location_batches, ignore_index=True),
-                                          geometry="geometry", crs=location_batches[0].crs)
-        # Two Gemeinden can match the same real-world candidate (e.g. a home_apartment building picked
-        # up by the spatial joins of two adjacent Gemeinden). The registry gives both occurrences the
-        # same location_id, but each Gemeinde appends its own row, so location_id can be duplicated.
-        # Merge: charging_points are summed (each occurrence is its own share of demand at the site),
-        # average_charging_capacity takes the max, everything else is the same physical location.
-        if all_locations["location_id"].duplicated().any():
-            merged = all_locations.groupby("location_id", as_index=False).agg({
-                "charging_points": "sum",
-                "average_charging_capacity": "max",
-                "use_case": "first",
-                "candidate_uid": "first",
-                "is_synthetic_location": "first",
-                "geometry": "first",
-            })
-            all_locations = gpd.GeoDataFrame(merged, geometry="geometry", crs=location_batches[0].crs)
-        loc_dictionary_cols = ["charging_points", "average_charging_capacity", "use_case"]
-        if args.drop_candidate_uid:
-            # Only safe for the last year of a scenario chain (see the --drop_candidate_uid help text).
-            all_locations = all_locations.drop(columns=["candidate_uid"])
-        else:
-            loc_dictionary_cols.append("candidate_uid")
-        all_locations.to_parquet(
-            out_dir / "ev_charging_location.parquet",
-            use_dictionary=loc_dictionary_cols,
-            column_encoding={"location_id": "DELTA_BINARY_PACKED"}, version="2.6")
-        final_n_locations = len(all_locations)
-
-    # ev_count_municipality: sampled vehicles per Gemeinde and car type, plus rs7_id. The car types keep
-    # this pipeline's own vocabulary (bev_commercial, phev_commercial, bev_light_duty_vehicle) instead of
-    # the target format's single "lgv" category. Derived from the built tables, so it reflects the
-    # vehicles actually sampled (after rounding), not the input demand.
-    joined = mapping_muni_all.merge(ev_pool_all[["ev_id", "rs7_id", "type"]], on="ev_id")
-    counts = joined.pivot_table(index="ags", columns="type", values="id", aggfunc="count", fill_value=0)
-    rs7_per_ags = joined.groupby("ags")["rs7_id"].first()
-    car_type_order = [c for c in vi.CAR_TYPE_COLUMNS.values() if c in counts.columns]
-    ev_count_municipality = counts[car_type_order].reset_index()
-    # int32 for the counts: unlike the other bounded columns this scales with demand (2037 has ~12.8x
-    # the vehicles of 2024), and 16-bit types are too close to a megacity's dominant car type.
-    ev_count_municipality[car_type_order] = ev_count_municipality[car_type_order].astype(np.int32)
-    # rs7_id: fixed 71-77 vocabulary, int8 as in ev_pool.
-    ev_count_municipality["rs7_id"] = ev_count_municipality["ags"].map(rs7_per_ags).astype(np.int8)
-    ev_count_municipality.to_parquet(out_dir / "ev_count_municipality.parquet", engine="pyarrow", index=False)
+    ev_pool_all, mapping_muni_all = _write_small_tables(ev_pool_batches, mapping_muni_batches, out_dir)
+    final_n_locations = _write_locations(location_batches, out_dir, args.drop_candidate_uid)
+    _write_count_municipality(mapping_muni_all, ev_pool_all, out_dir)
 
     print(f"--- done: {offsets['mapping_muni']} sampled vehicle instances ({offsets['ev']} distinct EVs/pool profiles, "
           f"{offsets['event']} event rows - dedup ratio {offsets['mapping_muni'] / max(1, offsets['ev']):.1f}x), "
@@ -842,52 +1011,8 @@ def main():
         )
     cfg = cp.ConfigParser()
     cfg.read(config_path)
-    simbev_pool_dir = cfg.get("data", "simbev_pool_dir", fallback=None) if cfg.has_section("data") else None
-    if simbev_pool_dir:
-        simbev_metadata_src = pathlib.Path(simbev_pool_dir) / "metadata_simbev_run.json"
-        if simbev_metadata_src.is_file():
-            shutil.copyfile(simbev_metadata_src, out_dir / "metadata_simbev_run.json")
-        else:
-            warnings.warn(f"metadata_simbev_run.json not found at {simbev_metadata_src}, skipping copy")
-    geolis_metadata = {
-        "scenario_name": cfg.get("data", "scenario_name", fallback=None) if cfg.has_section("data") else None,
-        "vehicle_input_file": str(args.vehicle_input_file),
-        "simbev_pool_dir": simbev_pool_dir,
-        "previous_scenario_dir": cfg.get("data", "previous_scenario_dir", fallback=None) if cfg.has_section("data") else None,
-        "location_registry_path": str(registry_path),
-        "random_seed": cfg.getint("basic", "random_seed", fallback=None) if cfg.has_section("basic") else None,
-        "result_dir": str(result_dir),
-        "consolidated_at": datetime.datetime.now().isoformat(),
-        "n_vehicle_instances": int(offsets["mapping_muni"]),
-        "n_distinct_evs": int(offsets["ev"]),
-        "n_event_rows": int(offsets["event"]),
-        "n_locations": int(final_n_locations) if final_n_locations is not None else int(offsets["location"]),
-    }
-    with open(out_dir / "metadata_geolis_run.json", "w") as f:
-        json.dump(geolis_metadata, f, indent=2, default=str)
-
-    # Master switch over all three reports (evaluation_report.xlsx, data_quality_report.html,
-    # dataset_report.html). With build_reports = false a run still produces the core tables, which the
-    # next scenario year's location-registry chain needs, without depending on this memory-heavy phase.
-    # Defaults to true.
-    build_reports = cfg.getboolean("analysis", "build_reports", fallback=True) if cfg.has_section("analysis") else True
-    if not build_reports:
-        print("--- [analysis] build_reports = false - skipping all three reports ---")
-        return
-
-    run_evaluation = cfg.getboolean("analysis", "run_evaluation", fallback=False) if cfg.has_section("analysis") else False
-    if run_evaluation:
-        from r4mu_geolis.reports import build_evaluation_report as ber
-        ber.write_report(result_dir, out_dir, args.vehicle_input_file, out_dir / "evaluation_report.xlsx")
-
-    # Always built, independent of run_evaluation: the referential-integrity check (does every charging
-    # event have a location?) is cheap compared to the consolidation and catches regressions early.
-    from r4mu_geolis.reports import build_data_quality_report as bdq
-    bdq.write_report(out_dir, out_dir / "data_quality_report.html")
-
-    # Structural overview of the six output tables (schemas, use-case/geo breakdowns, weekly load profile).
-    from r4mu_geolis.reports import build_dataset_report as bdr
-    bdr.write_report(out_dir, out_dir / "dataset_report.html")
+    _write_metadata(cfg, args, registry_path, result_dir, out_dir, offsets, final_n_locations)
+    _build_reports(cfg, args, result_dir, out_dir)
 
 
 if __name__ == "__main__":

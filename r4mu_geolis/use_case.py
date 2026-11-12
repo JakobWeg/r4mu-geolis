@@ -20,7 +20,149 @@ from r4mu_geolis import utility
 # Fixed stream marker for retail()'s own random generator.
 RETAIL_RNG_STREAM = 1
 
-def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_column="gewicht",
+def _events_of_use_case(uc_dict, charging_use_case: str) -> pd.DataFrame:
+    """Return the events with the given ``charging_use_case`` (index reset into an "index" column)."""
+    all_events = uc_dict["charging_event"]
+    return all_events.loc[all_events["charging_use_case"] == charging_use_case].reset_index()
+
+
+def _multi_use_street_events(uc_dict) -> pd.DataFrame:
+    """Return the street events of the multi-use group (index reset into an "index" column).
+
+    Membership is tested with a Python set and np.fromiter instead of .isin(), which has no fast path on
+    Arrow-backed object columns.
+    """
+    multi_use_group_set = set(uc_dict["multi_use_group"])
+    type_np = uc_dict["charging_event"]["Type"].to_numpy(dtype=object)
+    in_multi_use_group = np.fromiter(
+        (t in multi_use_group_set for t in type_np), dtype=bool, count=type_np.size
+    )
+    charging_events_street = uc_dict["charging_event"].loc[
+        (uc_dict["charging_event"]["charging_use_case"] == "street") & in_multi_use_group
+    ]
+    return charging_events_street.reset_index()
+
+
+def _join_events_to_locations(uc_id: str, locations: gpd.GeoDataFrame, located_events: pd.DataFrame, uc_dict):
+    """Attach the location attributes to the placed events and generate the location ids.
+
+    ``locations`` is modified in place (columns "index" and "location_id" are added). Events whose location
+    is missing are lost by the merge; the loss is reported by ``check_event_loss``.
+
+    Returns
+    -------
+    tuple
+        ``(merged_events, events_gdf)``: the merged events as DataFrame, and as GeoDataFrame with a
+        ``location_id`` column.
+    """
+    locations["index"] = locations.index
+    n_events_before_merge = len(located_events)
+    merged = located_events.merge(locations, left_on="assigned_location", right_on="index")
+    uc_helpers.check_event_loss(uc_id, n_events_before_merge, len(merged), uc_dict)
+    events_gdf = gpd.GeoDataFrame(merged, geometry="geometry")
+    events_gdf["location_id"] = uc_helpers.get_id(uc_id, events_gdf["assigned_location"].astype(int))
+    locations["location_id"] = uc_helpers.get_id(uc_id, pd.Series(locations.index).astype(int))
+    return merged, events_gdf
+
+
+def _save_use_case(uc_id: str, charging_locations: gpd.GeoDataFrame, events_gdf: gpd.GeoDataFrame, uc_dict):
+    """Drop locations without charging points, save locations and events, and return the kept locations."""
+    charging_locations = charging_locations[charging_locations["charging_points"] != 0]
+    utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
+    utility.save(events_gdf, uc_id, "charging-events", uc_dict)
+    return charging_locations
+
+
+def _installed_power(charging_locations: pd.DataFrame) -> int:
+    """Sum of ``average_charging_capacity * charging_points`` over the locations (kW)."""
+    return int((charging_locations["average_charging_capacity"] * charging_locations["charging_points"]).sum())
+
+
+def _summary(charging_locations: pd.DataFrame, energy) -> tuple:
+    """Return ``(charging_points, energy_kWh, installed_power_kW)`` of the saved locations."""
+    return int(charging_locations["charging_points"].sum()), int(energy), _installed_power(charging_locations)
+
+
+def _distribute_home_events(home_data, charging_events, uc_dict, simulation_steps, existing_points_column=None,
+                            existing_capacity_column=None, label=None):
+    """Event-wise placement of home events (no vehicle column); ``label`` is accepted but unused."""
+    return uc_helpers.distribute_charging_events(
+        home_data, charging_events, weight_column="weight", simulation_steps=simulation_steps,
+        fill_existing_first=True, rng=uc_dict["random_seed"],
+        existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
+    )
+
+
+def _place_work_multi_use(work_data, office_data, charging_events, uc_dict, weight_column, simulation_steps):
+    """Multi-use scenario for work: place work events on office and other work candidates, then street events.
+
+    ``charging_events`` carries the random ``office`` flag. Street events of the multi-use group are offered
+    the already opened office locations (``flexibility_multi_use``).
+
+    Returns
+    -------
+    tuple
+        ``(charging_locations_work, located_charging_events, street_events_without_multi_use)``: office and
+        other work locations (office ids start after the other candidates), the located work and multi-use
+        street events, and the street events that found no free office point.
+    """
+    in_region_not_office = work_data
+    in_region_not_office["office"] = False
+    in_region_office = office_data
+    in_region_office["office"] = True
+
+    charging_events_office = charging_events[charging_events["office"] == True].reset_index(drop=True)
+    charging_events_not_office = charging_events[charging_events["office"] == False].reset_index(drop=True)
+
+    (
+        charging_locations_work_office,
+        located_charging_events_office,
+        availability_mask_office
+    ) = uc_helpers.distribute_charging_events(
+        in_region_office, charging_events_office, weight_column=weight_column, simulation_steps=simulation_steps,
+        rng=uc_dict["random_seed"], return_mask=True, location_id_start=len(in_region_not_office)
+    )
+    charging_locations_work_office["office"] = True
+    located_charging_events_office["office"] = True
+    (
+        charging_locations_work_not_office,
+        located_charging_events_not_office,
+        availability_mask_not_office
+    ) = uc_helpers.distribute_charging_events(
+        in_region_not_office, charging_events_not_office, weight_column=weight_column, simulation_steps=simulation_steps,
+        rng=uc_dict["random_seed"], return_mask=True
+    )
+    charging_locations_work_not_office["office"] = False
+    located_charging_events_not_office["office"] = False
+
+    charging_events_public = _multi_use_street_events(uc_dict)
+    charging_events_public["office"] = True
+
+    # Distribute these street events onto the already opened office locations (multi-use)
+    charging_locations_work_after_multi_use, located_public_events = uc_helpers.distribute_charging_events(
+        charging_locations_work_office, charging_events_public, weight_column=weight_column, simulation_steps=simulation_steps,
+        rng=uc_dict["random_seed"], fill_existing_only=True, availability_mask=availability_mask_office,
+        flexibility_multi_use=uc_dict["flexibility_multi_use"], location_id_start=len(in_region_not_office)
+    )
+
+    located_public_events_assigned = located_public_events[located_public_events["assigned_location"].notna()]
+    located_public_events_assigned["multi_use"] = True
+
+    located_charging_events = pd.concat([located_charging_events_not_office, located_charging_events_office])
+    located_charging_events["multi_use"] = False
+
+    # Combine work and multi-use street events
+    located_charging_events = pd.concat([located_charging_events, located_public_events_assigned], ignore_index=True)
+
+    charging_events_public_no_multi_use_possible = located_public_events[located_public_events["assigned_location"].isna()].reset_index()
+    charging_events_public_no_multi_use_possible["office"] = False
+
+    charging_locations_work_office = charging_locations_work_office.to_crs(charging_locations_work_not_office.crs)
+    charging_locations_work = pd.concat([charging_locations_work_not_office, charging_locations_work_office])
+    return charging_locations_work, located_charging_events, charging_events_public_no_multi_use_possible
+
+
+def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_column="weight",
         charging_use_case="urban_fast", exclude_shopping=True, simulation_steps=2000,
         existing_points_column=None, existing_capacity_column=None):
     """Place the fast-charging (HPC) events of one use case onto HPC candidate locations.
@@ -44,8 +186,8 @@ def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_co
         Use case id used for output file names and location ids; must be a key of the use-case map in
         ``use_case_helpers.get_id``.
     weight_column : str
-        Column of ``hpc_data`` used as sampling weight (``"gewicht"`` from ``utility.calculate_hpc_locations``
-        or the ``"weight"`` column shipped with the data_DE candidates).
+        Column of ``hpc_data`` used as sampling weight (the ``"weight"`` column of the prepared candidate
+        layers).
     charging_use_case : str
         Value of ``charging_use_case`` to place, e.g. "urban_fast" or "highway_fast".
     exclude_shopping : bool
@@ -66,54 +208,26 @@ def hpc(hpc_data: gpd.GeoDataFrame, uc_dict, timestep=15, uc_id="hpc", weight_co
 
     # Compare with == instead of .isin([x]): .isin() on an Arrow-backed string column has no fast path
     # for a single value, and this table can be very large for megacities.
-    mask =uc_dict["charging_event"]["charging_use_case"] == charging_use_case
+    mask = uc_dict["charging_event"]["charging_use_case"] == charging_use_case
     if exclude_shopping:
         mask &= uc_dict["charging_event"]["location"] != "shopping"
     charging_events = uc_dict["charging_event"].loc[mask].reset_index()
 
-    in_region = hpc_data
-
-    num_hpc = charging_events.loc[
-        charging_events["charging_use_case"] == charging_use_case
-    ].shape[0]
-
-    if num_hpc > 0:
-        (
-            charging_locations_hpc,
-            located_charging_events,
-        ) = uc_helpers.distribute_charging_events(
-            in_region, charging_events, weight_column=weight_column, simulation_steps=simulation_steps,
-            rng=uc_dict["random_seed"], existing_points_column=existing_points_column,
-            existing_capacity_column=existing_capacity_column)
-
-        # Merge charging events and locations
-        charging_locations_hpc["index"] = charging_locations_hpc.index
-        _n_events_before_merge = len(located_charging_events)
-        located_charging_events = located_charging_events.merge(
-            charging_locations_hpc, left_on="assigned_location", right_on="index"
-        )
-        uc_helpers.check_event_loss(uc_id, _n_events_before_merge, len(located_charging_events), uc_dict)
-
-        located_charging_events_gdf = gpd.GeoDataFrame(
-            located_charging_events, geometry="geometry"
-        )
-
-        located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf["assigned_location"].astype(int))
-        charging_locations_hpc["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations_hpc.index).astype(int))
-
-        charging_locations = charging_locations_hpc[uc_dict["columns_output_locations"]]
-        located_charging_events_gdf = located_charging_events_gdf[uc_dict["columns_output_chargingevents"]]
-
-        charging_locations = charging_locations[charging_locations["charging_points"] != 0]
-
-        utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
-        utility.save(located_charging_events_gdf, uc_id, "charging-events", uc_dict)
-
-        return (int(charging_locations["charging_points"].sum()), int(charging_events["energy"].sum()),
-                int((charging_locations["average_charging_capacity"] * charging_locations["charging_points"]).sum()))
-    else:
+    if charging_events.empty:
         return 0, 0, 0
 
+    charging_locations_hpc, located_charging_events = uc_helpers.distribute_charging_events(
+        hpc_data, charging_events, weight_column=weight_column, simulation_steps=simulation_steps,
+        rng=uc_dict["random_seed"], existing_points_column=existing_points_column,
+        existing_capacity_column=existing_capacity_column)
+
+    _, located_charging_events_gdf = _join_events_to_locations(
+        uc_id, charging_locations_hpc, located_charging_events, uc_dict)
+
+    charging_locations = charging_locations_hpc[uc_dict["columns_output_locations"]]
+    located_charging_events_gdf = located_charging_events_gdf[uc_dict["columns_output_chargingevents"]]
+    charging_locations = _save_use_case(uc_id, charging_locations, located_charging_events_gdf, uc_dict)
+    return _summary(charging_locations, charging_events["energy"].sum())
 
 def _street_events(uc_dict, events_after_multi_use: pd.DataFrame = None) -> pd.DataFrame:
     """Return the street events that ``public()`` has to place.
@@ -240,19 +354,8 @@ def public(
     charging_locations = pd.concat([locations_public, locations_home], ignore_index=True)
     located_charging_events = pd.concat([located_public, located_home], ignore_index=True)
 
-    # Merge charging events and locations
-    charging_locations["index"] = charging_locations.index
-    n_events_before_merge = len(located_charging_events)
-    located_charging_events = located_charging_events.merge(
-        charging_locations, left_on="assigned_location", right_on="index")
-    uc_helpers.check_event_loss("public", n_events_before_merge, len(located_charging_events), uc_dict)
-
-    located_charging_events_gdf = gpd.GeoDataFrame(located_charging_events, geometry="geometry")
-
-    # Generate ids and reduce columns
-    located_charging_events_gdf["location_id"] = uc_helpers.get_id(
-        uc_id, located_charging_events_gdf["assigned_location"].astype(int))
-    charging_locations["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations.index).astype(int))
+    _, located_charging_events_gdf = _join_events_to_locations(
+        uc_id, charging_locations, located_charging_events, uc_dict)
 
     columns_locations = uc_dict["columns_output_locations"].copy()
     columns_locations.append("mode")
@@ -276,13 +379,8 @@ def public(
     charging_locations, located_charging_events = uc_helpers.postprocess_public_demands(
         charging_locations, located_charging_events_gdf)
     charging_locations = charging_locations.drop(columns=["seed_installed_kw"], errors="ignore")
-    charging_locations = charging_locations[charging_locations["charging_points"] != 0]
-
-    utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
-    utility.save(located_charging_events_gdf, uc_id, "charging-events", uc_dict)
-
-    return (int(charging_locations["charging_points"].sum()), int(charging_events["energy"].sum()),
-            int((charging_locations["average_charging_capacity"] * charging_locations["charging_points"]).sum()))
+    charging_locations = _save_use_case(uc_id, charging_locations, located_charging_events_gdf, uc_dict)
+    return _summary(charging_locations, charging_events["energy"].sum())
 
 
 def home(home_data: gpd.GeoDataFrame, uc_dict, mode, simulation_steps=2000, vehicle_column=None,
@@ -336,17 +434,16 @@ def home(home_data: gpd.GeoDataFrame, uc_dict, mode, simulation_steps=2000, vehi
         energy of overflow events is excluded, since they are counted by the apartment call.
     """
 
-    in_region = home_data
+    if mode not in ("apartment", "detached"):
+        raise ValueError(f"mode must be 'apartment' or 'detached', got {mode!r}")
+    uc_id = f"home_{mode}"
+    overflow_energy = 0.0
+    place_kwargs = dict(
+        existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
+        label=f"{label} {uc_id}" if label else uc_id)
 
     if mode == "apartment":
-        uc_id = "home_apartment"
-        charging_events = (
-            uc_dict["charging_event"]
-            .loc[
-                uc_dict["charging_event"]["charging_use_case"] == "home_apartment"
-            ]
-            .reset_index()
-        )
+        charging_events = _events_of_use_case(uc_dict, "home_apartment")
         # Vehicles that did not fit onto a one-/two-family house (home_detached ran before this call)
         overflow_in = uc_dict.get("home_detached_overflow")
         if overflow_in is not None and len(overflow_in):
@@ -354,39 +451,20 @@ def home(home_data: gpd.GeoDataFrame, uc_dict, mode, simulation_steps=2000, vehi
         uc_dict["home_detached_overflow"] = None
         if vehicle_column:
             charging_locations_home, located_charging_events = uc_helpers.distribute_charging_events_per_vehicle(
-                in_region, charging_events, weight_column="weight",
+                home_data, charging_events, weight_column="weight",
                 simulation_steps=simulation_steps, vehicle_column=vehicle_column, rng=uc_dict["random_seed"],
-                existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
-                label=f"{label} {uc_id}" if label else uc_id, max_reuse_candidates=max_reuse_candidates,
+                max_reuse_candidates=max_reuse_candidates, **place_kwargs,
             )
         else:
-            (
-                charging_locations_home,
-                located_charging_events,
-            ) = uc_helpers.distribute_charging_events(
-                in_region,
-                charging_events,
-                weight_column="weight",
-                simulation_steps=simulation_steps, fill_existing_first=True,
-                rng=uc_dict["random_seed"],
-                existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
-            )
-
-    elif mode == "detached":
-        uc_id = "home_detached"
-        charging_events = (
-            uc_dict["charging_event"]
-            .loc[uc_dict["charging_event"]["charging_use_case"] == "home_detached"]
-            .reset_index()
-        )
-        overflow_energy = 0.0
+            charging_locations_home, located_charging_events = _distribute_home_events(
+                home_data, charging_events, uc_dict, simulation_steps, **place_kwargs)
+    else:
+        charging_events = _events_of_use_case(uc_dict, "home_detached")
         if vehicle_column and max_points_per_address:
             charging_locations_home, located_charging_events, overflow_events = uc_helpers.distribute_charging_events_household_capped(
-                in_region, charging_events, weight_column="weight",
+                home_data, charging_events, weight_column="weight",
                 vehicle_column=vehicle_column, household_column=None, rng=uc_dict["random_seed"],
-                existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
-                label=f"{label} {uc_id}" if label else uc_id,
-                max_points_per_address=max_points_per_address, return_overflow=True,
+                max_points_per_address=max_points_per_address, return_overflow=True, **place_kwargs,
             )
             uc_dict["home_detached_overflow"] = overflow_events
             overflow_energy = float(overflow_events["energy"].sum())
@@ -394,56 +472,22 @@ def home(home_data: gpd.GeoDataFrame, uc_dict, mode, simulation_steps=2000, vehi
             # Household-capped instead of the time-window search used for apartments: a detached house has
             # at most 1-2 households, each with its own dedicated point (see the helper's docstring).
             charging_locations_home, located_charging_events = uc_helpers.distribute_charging_events_household_capped(
-                in_region, charging_events, weight_column="weight",
-                vehicle_column=vehicle_column, household_column=None, rng=uc_dict["random_seed"],
-                existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
-                label=f"{label} {uc_id}" if label else uc_id,
+                home_data, charging_events, weight_column="weight",
+                vehicle_column=vehicle_column, household_column=None, rng=uc_dict["random_seed"], **place_kwargs,
             )
         else:
-            (
-                charging_locations_home,
-                located_charging_events,
-            ) = uc_helpers.distribute_charging_events(
-                in_region,
-                charging_events,
-                weight_column="weight",
-                simulation_steps=simulation_steps, fill_existing_first=True,
-                rng=uc_dict["random_seed"],
-                existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
-            )
+            charging_locations_home, located_charging_events = _distribute_home_events(
+                home_data, charging_events, uc_dict, simulation_steps, **place_kwargs)
 
-    else:
-        pass
-
-    # Merge charging events and locations
-    charging_locations_home["index"] = charging_locations_home.index
-    _n_events_before_merge = len(located_charging_events)
-    located_charging_events = located_charging_events.merge(
-        charging_locations_home, left_on="assigned_location", right_on="index"
-    )
-    uc_helpers.check_event_loss(f"home_{mode}", _n_events_before_merge, len(located_charging_events), uc_dict)
-    located_charging_events_gdf = gpd.GeoDataFrame(
-        located_charging_events, geometry="geometry"
-    )
-
-    # Generate ids and reduce columns
-    located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[
-        "assigned_location"].astype(int))
-    charging_locations_home["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations_home.index).astype(int))
-
+    _, located_charging_events_gdf = _join_events_to_locations(
+        uc_id, charging_locations_home, located_charging_events, uc_dict)
     charging_locations = charging_locations_home[uc_dict["columns_output_locations"]]
-
     located_charging_events_gdf = located_charging_events_gdf[uc_dict["columns_output_chargingevents"]]
-
-    charging_locations = charging_locations[charging_locations["charging_points"] != 0]
-
-    utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
-    utility.save(located_charging_events_gdf, uc_id, "charging-events", uc_dict)
+    charging_locations = _save_use_case(uc_id, charging_locations, located_charging_events_gdf, uc_dict)
 
     # Energy of the events placed by this call (home_detached overflow events are counted with home_apartment)
-    energy = charging_events["energy"].sum() - (overflow_energy if mode == "detached" else 0.0)
-    return (int(charging_locations["charging_points"].sum()), int(energy),
-            int((charging_locations["average_charging_capacity"]*charging_locations["charging_points"]).sum()))
+    energy = charging_events["energy"].sum() - overflow_energy
+    return _summary(charging_locations, energy)
 
 def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weight", simulation_steps=2000, vehicle_column=None,
          existing_points_column=None, existing_capacity_column=None, label=None,
@@ -502,127 +546,37 @@ def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weigh
     - The office flag is drawn from numpy's global random state, not from ``uc_dict["random_seed"]``.
     """
     uc_id = "work"
+    multi_use = uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "work"
 
-    charging_events = (
-        uc_dict["charging_event"]
-        .loc[uc_dict["charging_event"]["charging_use_case"] == "work"]
-        .reset_index()
-    )
-
-
+    charging_events = _events_of_use_case(uc_dict, "work")
     charging_events['office'] = np.random.choice([True, False], size=len(charging_events),
                                                  p=[uc_dict["share_office_parking"],
                                                     1 - uc_dict["share_office_parking"]])
 
-    if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "work":
-
-        in_region_not_office = work_data
-        in_region_not_office["office"] = False
-        in_region_office = office_data
-        in_region_office["office"] = True
-
-        charging_events_office = charging_events[charging_events["office"] == True].reset_index(drop=True)
-
-        charging_events_not_office = charging_events[charging_events["office"] == False].reset_index(drop=True)
-
-        (
-            charging_locations_work_office,
-            located_charging_events_office,
-            availability_mask_office
-        ) = uc_helpers.distribute_charging_events(
-            in_region_office, charging_events_office, weight_column=weight_column, simulation_steps=simulation_steps,
-            rng=uc_dict["random_seed"], return_mask=True, location_id_start= len(in_region_not_office)
+    if multi_use:
+        (charging_locations_work, located_charging_events,
+         charging_events_public_no_multi_use_possible) = _place_work_multi_use(
+            work_data, office_data, charging_events, uc_dict, weight_column, simulation_steps)
+    elif vehicle_column:
+        charging_locations_work, located_charging_events, _ = uc_helpers.distribute_charging_events_per_vehicle(
+            work_data, charging_events, weight_column=weight_column, simulation_steps=simulation_steps,
+            vehicle_column=vehicle_column, rng=uc_dict["random_seed"], return_mask=True,
+            existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
+            label=f"{label} {uc_id}" if label else uc_id, max_reuse_candidates=max_reuse_candidates,
+            max_points_per_location=uc_dict.get("work_max_points"),
         )
-        charging_locations_work_office["office"] = True
-        located_charging_events_office["office"] = True
-        (
-            charging_locations_work_not_office,
-            located_charging_events_not_office,
-            availability_mask_not_office
-        ) = uc_helpers.distribute_charging_events(
-            in_region_not_office, charging_events_not_office, weight_column=weight_column, simulation_steps=simulation_steps,
-            rng=uc_dict["random_seed"], return_mask=True
-        )
-        charging_locations_work_not_office["office"] = False
-        located_charging_events_not_office["office"] = False
-
-        # Street events of the multi-use group. Membership is tested with a Python set and np.fromiter
-        # instead of .isin(), which has no fast path on Arrow-backed object columns.
-        multi_use_group_set = set(uc_dict["multi_use_group"])
-        type_np = uc_dict["charging_event"]["Type"].to_numpy(dtype=object)
-        in_multi_use_group = np.fromiter(
-            (t in multi_use_group_set for t in type_np), dtype=bool, count=type_np.size
-        )
-        charging_events_street = uc_dict["charging_event"].loc[
-            (uc_dict["charging_event"]["charging_use_case"] == "street") & in_multi_use_group
-        ]
-        charging_events_public = charging_events_street.reset_index()
-        charging_events_public["office"] = True
-
-        # Distribute these street events onto the already opened office locations (multi-use)
-        charging_locations_work_after_multi_use, located_public_events = uc_helpers.distribute_charging_events(
-            charging_locations_work_office, charging_events_public, weight_column=weight_column, simulation_steps=simulation_steps,
-            rng=uc_dict["random_seed"], fill_existing_only=True, availability_mask=availability_mask_office,
-            flexibility_multi_use=uc_dict["flexibility_multi_use"], location_id_start= len(in_region_not_office)
-        )
-
-        located_public_events_assigned = located_public_events[located_public_events["assigned_location"].notna()]
-
-        located_public_events_assigned["multi_use"] = True
-
-        located_charging_events = pd.concat([located_charging_events_not_office, located_charging_events_office])
-
-        located_charging_events["multi_use"] = False
-
-        # Combine work and multi-use street events
-        located_charging_events = pd.concat([located_charging_events, located_public_events_assigned], ignore_index=True)
-
-        charging_events_public_no_multi_use_possible = located_public_events[located_public_events["assigned_location"].isna()].reset_index()
-        charging_events_public_no_multi_use_possible["office"] = False
-
-        charging_locations_work_office = charging_locations_work_office.to_crs( charging_locations_work_not_office.crs)
-        charging_locations_work = pd.concat([charging_locations_work_not_office, charging_locations_work_office])
-
     else:
-        in_region = work_data
+        charging_locations_work, located_charging_events, _ = uc_helpers.distribute_charging_events(
+            work_data, charging_events, weight_column=weight_column, simulation_steps=simulation_steps,
+            rng=uc_dict["random_seed"], return_mask=True,
+            existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
+        )
 
-        if vehicle_column:
-            charging_locations_work, located_charging_events, availability_mask = uc_helpers.distribute_charging_events_per_vehicle(
-                in_region, charging_events, weight_column=weight_column, simulation_steps=simulation_steps,
-                vehicle_column=vehicle_column, rng=uc_dict["random_seed"], return_mask=True,
-                existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
-                label=f"{label} {uc_id}" if label else uc_id, max_reuse_candidates=max_reuse_candidates,
-                max_points_per_location=uc_dict.get("work_max_points"),
-            )
-        else:
-            (
-                charging_locations_work,
-                located_charging_events,
-                availability_mask
-            ) = uc_helpers.distribute_charging_events(
-                in_region, charging_events, weight_column=weight_column, simulation_steps=simulation_steps,
-                rng=uc_dict["random_seed"], return_mask=True,
-                existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
-            )
-
-    # Merge charging events and locations
-    charging_locations_work["index"] = charging_locations_work.index
-    _n_events_before_merge = len(located_charging_events)
-    located_charging_events = located_charging_events.merge(
-        charging_locations_work, left_on="assigned_location", right_on="index"
-    )
-    uc_helpers.check_event_loss("work", _n_events_before_merge, len(located_charging_events), uc_dict)
-    located_charging_events_gdf = gpd.GeoDataFrame(
-        located_charging_events, geometry="geometry"
-    )
+    _, located_charging_events_gdf = _join_events_to_locations(
+        uc_id, charging_locations_work, located_charging_events, uc_dict)
     located_charging_events_gdf = located_charging_events_gdf.rename(columns={"office_x": "office"})
 
-    # Generate ids and reduce columns
-    located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[
-        "assigned_location"].astype(int))
-    charging_locations_work["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations_work.index).astype(int))
-
-    if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "work":
+    if multi_use:
         keys_events = uc_dict["columns_output_chargingevents"] + ["multi_use", "office"]
         keys_locations = uc_dict["columns_output_locations"] + ["office"]
         located_charging_events_gdf = located_charging_events_gdf[keys_events]
@@ -631,32 +585,27 @@ def work(work_data, uc_dict, office_data=None, timestep=15, weight_column="weigh
         located_charging_events_gdf = located_charging_events_gdf[uc_dict["columns_output_chargingevents"]]
         charging_locations = charging_locations_work[uc_dict["columns_output_locations"]]
 
-    charging_locations = charging_locations[charging_locations["charging_points"] != 0]
+    charging_locations = _save_use_case(uc_id, charging_locations, located_charging_events_gdf, uc_dict)
 
-    utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
-    utility.save(located_charging_events_gdf, uc_id, "charging-events", uc_dict)
+    if not multi_use:
+        return _summary(charging_locations, charging_events["energy"].sum())
 
-    if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "work":
-        charging_locations_office = charging_locations.loc[charging_locations["office"] == True]
-        located_charging_events_gdf_office = located_charging_events_gdf.loc[located_charging_events_gdf["office"] == True]
+    charging_locations_office = charging_locations.loc[charging_locations["office"] == True]
+    located_charging_events_gdf_office = located_charging_events_gdf.loc[located_charging_events_gdf["office"] == True]
 
-        charging_locations_not_office = charging_locations.loc[charging_locations["office"] == False]
-        located_charging_events_gdf_not_office = located_charging_events_gdf.loc[located_charging_events_gdf["office"] == False]
+    charging_locations_not_office = charging_locations.loc[charging_locations["office"] == False]
+    located_charging_events_gdf_not_office = located_charging_events_gdf.loc[located_charging_events_gdf["office"] == False]
 
-        utility.save(charging_locations, uc_id, "charging-locations-office-spezial", uc_dict)
-        utility.save(located_charging_events_gdf, uc_id, "charging-events-office-spezial", uc_dict)
-        utility.save(charging_locations_not_office, uc_id, "charging-locations-not_office", uc_dict)
-        utility.save(located_charging_events_gdf_not_office, uc_id, "charging-events-not_office", uc_dict)
+    utility.save(charging_locations, uc_id, "charging-locations-office-spezial", uc_dict)
+    utility.save(located_charging_events_gdf, uc_id, "charging-events-office-spezial", uc_dict)
+    utility.save(charging_locations_not_office, uc_id, "charging-locations-not_office", uc_dict)
+    utility.save(located_charging_events_gdf_not_office, uc_id, "charging-events-not_office", uc_dict)
 
-    if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "work":
-        return (int(charging_locations_office["charging_points"].sum()), int(located_charging_events_gdf_office["energy"].sum()),
-            int((charging_locations_office["average_charging_capacity"]*charging_locations_office["charging_points"]).sum()),
-                int(charging_locations_not_office["charging_points"].sum()), int(located_charging_events_gdf_not_office["energy"].sum()),
-                int((charging_locations_not_office["average_charging_capacity"] * charging_locations["charging_points"]).sum()),
-                charging_events_public_no_multi_use_possible)
-    else:
-        return (int(charging_locations["charging_points"].sum()), int(charging_events["energy"].sum()),
-            int((charging_locations["average_charging_capacity"]*charging_locations["charging_points"]).sum()))
+    return (int(charging_locations_office["charging_points"].sum()), int(located_charging_events_gdf_office["energy"].sum()),
+            _installed_power(charging_locations_office),
+            int(charging_locations_not_office["charging_points"].sum()), int(located_charging_events_gdf_not_office["energy"].sum()),
+            int((charging_locations_not_office["average_charging_capacity"] * charging_locations["charging_points"]).sum()),
+            charging_events_public_no_multi_use_possible)
 
 def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
            existing_points_column=None, existing_capacity_column=None):
@@ -700,16 +649,12 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
       of the Gemeinde consumed.
     """
     uc_id = "retail"
+    multi_use = uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "retail"
+    all_events = uc_dict["charging_event"]
 
-    charging_events_retail_slow = uc_dict["charging_event"].loc[
-        uc_dict["charging_event"]["charging_use_case"] == "retail"
-    ]
-
-    charging_events_retail_hpc = uc_dict["charging_event"].loc[
-        (uc_dict["charging_event"]["charging_use_case"] == "urban_fast")
-        & (uc_dict["charging_event"]["location"] == "shopping")
-    ]
-
+    charging_events_retail_slow = all_events.loc[all_events["charging_use_case"] == "retail"]
+    charging_events_retail_hpc = all_events.loc[
+        (all_events["charging_use_case"] == "urban_fast") & (all_events["location"] == "shopping")]
     charging_events = pd.concat(
         [charging_events_retail_slow, charging_events_retail_hpc],
         axis=0,
@@ -727,15 +672,13 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
     in_region = retail_data[cols].reset_index(drop=True)
 
     if in_region.empty or charging_events.empty:
-        if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "retail":
+        if multi_use:
             return 0, 0, 0, pd.DataFrame()
-        else:
-            return 0, 0, 0
+        return 0, 0, 0
 
     # Own RNG so that retail locations are deterministic and independent of how many random numbers the
     # other use cases of the Gemeinde consumed. Seeded per Gemeinde (seed, AGS) plus a fixed stream marker,
-    # so the stream differs from the general per-Gemeinde generator. Without an AGS (Berlin pipeline) the
-    # plain seed is used.
+    # so the stream differs from the general per-Gemeinde generator. Without an AGS the plain seed is used.
     if uc_dict.get("ags") is not None:
         rng_retail = np.random.default_rng((uc_dict["seed"], int(uc_dict["ags"]), RETAIL_RNG_STREAM))
     else:
@@ -750,19 +693,8 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
         existing_capacity_column=existing_capacity_column
     )
 
-    if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "retail":
-
-        # Street events of the multi-use group. Membership is tested with a Python set and np.fromiter
-        # instead of .isin(), which has no fast path on Arrow-backed object columns.
-        multi_use_group_set = set(uc_dict["multi_use_group"])
-        type_np = uc_dict["charging_event"]["Type"].to_numpy(dtype=object)
-        in_multi_use_group = np.fromiter(
-            (t in multi_use_group_set for t in type_np), dtype=bool, count=type_np.size
-        )
-        charging_events_street = uc_dict["charging_event"].loc[
-            (uc_dict["charging_event"]["charging_use_case"] == "street") & in_multi_use_group
-        ]
-        charging_events_public = charging_events_street.reset_index()
+    if multi_use:
+        charging_events_public = _multi_use_street_events(uc_dict)
 
         # Distribute these street events onto the already opened retail locations
         charging_locations_retail_after_multi_use, located_public_events = uc_helpers.distribute_charging_events(
@@ -772,7 +704,6 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
         )
 
         located_public_events_assigned = located_public_events[located_public_events["assigned_location"].notna()]
-
         located_public_events_assigned["multi_use"] = True
 
         located_charging_events["multi_use"] = False
@@ -782,43 +713,23 @@ def retail(retail_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
 
         charging_events_public_no_multi_use_possible = located_public_events[located_public_events["assigned_location"].isna()].reset_index()
 
-    # Merge charging events and locations
-    charging_locations_retail["index"] = charging_locations_retail.index
-    _n_events_before_merge = len(located_charging_events)
-    located_charging_events = located_charging_events.merge(
-        charging_locations_retail, left_on="assigned_location", right_on="index"
-    )
-    uc_helpers.check_event_loss("retail", _n_events_before_merge, len(located_charging_events), uc_dict)
-    located_charging_events_gdf = gpd.GeoDataFrame(
-        located_charging_events, geometry="geometry"
-    )
-
-    # Generate ids and reduce columns
-    located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[
-        "assigned_location"].astype(int))
-    charging_locations_retail["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations_retail.index).astype(int))
+    located_charging_events, located_charging_events_gdf = _join_events_to_locations(
+        uc_id, charging_locations_retail, located_charging_events, uc_dict)
 
     charging_locations = charging_locations_retail[uc_dict["columns_output_locations"]]
-    if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "retail":
-        keys = uc_dict["columns_output_chargingevents"] + ["multi_use"]
-        located_charging_events_gdf = located_charging_events_gdf[keys]
+    if multi_use:
+        located_charging_events_gdf = located_charging_events_gdf[uc_dict["columns_output_chargingevents"] + ["multi_use"]]
     else:
         located_charging_events_gdf = located_charging_events_gdf[uc_dict["columns_output_chargingevents"]]
 
     # TODO: check that all ids are consistent in the multi-use scenario.
 
-    charging_locations = charging_locations[charging_locations["charging_points"] != 0]
+    charging_locations = _save_use_case(uc_id, charging_locations, located_charging_events_gdf, uc_dict)
 
-    utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
-    utility.save(located_charging_events_gdf, uc_id, "charging-events", uc_dict)
-
-    if uc_dict["multi_use_concept"] and uc_dict["use_case_multi_use"] == "retail":
-        return (int(charging_locations["charging_points"].sum()), int(located_charging_events["energy"].sum()),
-                int((charging_locations["average_charging_capacity"]*charging_locations["charging_points"]).sum()),
-                charging_events_public_no_multi_use_possible)
-    else:
-        return (int(charging_locations["charging_points"].sum()), int(located_charging_events["energy"].sum()),
-                int((charging_locations["average_charging_capacity"]*charging_locations["charging_points"]).sum()))
+    summary = _summary(charging_locations, located_charging_events["energy"].sum())
+    if multi_use:
+        return (*summary, charging_events_public_no_multi_use_possible)
+    return summary
 
 def depot(depot_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
           existing_points_column=None, existing_capacity_column=None):
@@ -847,47 +758,19 @@ def depot(depot_data: gpd.GeoDataFrame, uc_dict, simulation_steps=2000,
         ``(charging_points, energy_kWh, installed_power_kW)`` of the saved depot locations and events.
     """
     uc_id = "depot"
-    charging_events_depot = uc_dict["charging_event"].loc[
-        uc_dict["charging_event"]["charging_use_case"] == "depot"
-    ]
+    charging_events = _events_of_use_case(uc_dict, "depot")
 
-    charging_events = charging_events_depot.reset_index()
-
-    in_region = depot_data
-
-    (
-        charging_locations_depot,
-        located_charging_events,
-    ) = uc_helpers.distribute_charging_events(
-        in_region, charging_events, weight_column="weight", simulation_steps=simulation_steps,
+    charging_locations_depot, located_charging_events = uc_helpers.distribute_charging_events(
+        depot_data, charging_events, weight_column="weight", simulation_steps=simulation_steps,
         rng=uc_dict["random_seed"],
         existing_points_column=existing_points_column, existing_capacity_column=existing_capacity_column,
     )
 
-    # Merge charging events and locations
-    charging_locations_depot["index"] = charging_locations_depot.index
-    _n_events_before_merge = len(located_charging_events)
-    located_charging_events = located_charging_events.merge(
-        charging_locations_depot, left_on="assigned_location", right_on="index"
-    )
-    uc_helpers.check_event_loss("depot", _n_events_before_merge, len(located_charging_events), uc_dict)
-
-    located_charging_events_gdf = gpd.GeoDataFrame(
-        located_charging_events, geometry="geometry"
-    )
-
-    # Generate ids and reduce columns
-    located_charging_events_gdf["location_id"] = uc_helpers.get_id(uc_id, located_charging_events_gdf[
-        "assigned_location"].astype(int))
-    charging_locations_depot["location_id"] = uc_helpers.get_id(uc_id, pd.Series(charging_locations_depot.index).astype(int))
+    located_charging_events, located_charging_events_gdf = _join_events_to_locations(
+        uc_id, charging_locations_depot, located_charging_events, uc_dict)
 
     charging_locations = charging_locations_depot[uc_dict["columns_output_locations"]]
     located_charging_events_gdf = located_charging_events_gdf[uc_dict["columns_output_chargingevents"]]
+    charging_locations = _save_use_case(uc_id, charging_locations, located_charging_events_gdf, uc_dict)
 
-    charging_locations = charging_locations[charging_locations["charging_points"] != 0]
-
-    utility.save(charging_locations, uc_id, "charging-locations", uc_dict)
-    utility.save(located_charging_events_gdf, uc_id, "charging-events", uc_dict)
-
-    return (int(charging_locations["charging_points"].sum()), int(located_charging_events["energy"].sum()),
-            int((charging_locations["average_charging_capacity"]*charging_locations["charging_points"]).sum()))
+    return _summary(charging_locations, located_charging_events["energy"].sum())
