@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+docs/_build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Input data (large or licensed - see README, "Data")
+data/
+data_DE/
+data_DE_new/
+geodata_minimal/
+simbev-profile/
+scenario/*.xlsx
+scenario/Archiv/
+
+# Results and logs
+results/
+*.log
+scratch_*.parquet
+*.backup_*
+
+# Local helper scripts, never part of the package
+/_*.py
+/_*.ps1
+/run_*.sh
+/run_*.bat
